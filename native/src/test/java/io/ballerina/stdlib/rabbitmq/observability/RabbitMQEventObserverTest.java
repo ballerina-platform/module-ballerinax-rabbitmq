@@ -357,6 +357,63 @@ public class RabbitMQEventObserverTest {
     }
 
     @Test
+    public void testShutdownDuringCommitKeepsTheCommittedBatch() {
+        FakeChannel channel = new FakeChannel();
+        RabbitMQEventObserver observer = observer();
+        observer.received("orders", 10, 1, false, null);
+        RabbitMQEventTransaction transaction = new RabbitMQEventTransaction();
+        transaction.discardOnShutdown(channel.proxy());
+        transaction.settled(observer, 1, false, RabbitMQEventConstants.OUTCOME_ACCEPTED);
+        transaction.published(observer, "events", 20);
+
+        // txCommit succeeded, then the channel shut down before the metrics were counted
+        transaction.ending();
+        channel.shutdown(false);
+        Assert.assertEquals(transaction.pending(), 2, "A batch being committed is left to the commit's outcome.");
+        transaction.end(true, false);
+        Assert.assertEquals(observer.inflight(), 0, "The committed ack must be counted.");
+        Assert.assertEquals(transaction.pending(), 0);
+
+        // After the commit ended, a shutdown discards again
+        channel.recover();
+        transaction.published(observer, "events", 20);
+        channel.shutdown(false);
+        Assert.assertEquals(transaction.pending(), 0);
+    }
+
+    @Test
+    public void testRecordAfterShutdownIsDroppedUntilTheChannelRecovers() {
+        FakeChannel channel = new FakeChannel();
+        RabbitMQEventObserver observer = observer();
+        RabbitMQEventTransaction transaction = new RabbitMQEventTransaction();
+        transaction.discardOnShutdown(channel.proxy());
+        channel.shutdown(false);
+
+        // Read the transaction before the shutdown, recorded after the discard: the broker dropped this work
+        transaction.published(observer, "events", 20);
+        transaction.settled(observer, 1, false, RabbitMQEventConstants.OUTCOME_ACCEPTED);
+        Assert.assertEquals(transaction.pending(), 0);
+
+        channel.recover();
+        transaction.published(observer, "events", 20);
+        Assert.assertEquals(transaction.pending(), 1, "The recovered channel records again.");
+    }
+
+    @Test
+    public void testPendingPublishDestinationsAreBounded() {
+        RabbitMQEventObserver observer = observer();
+        RabbitMQEventTransaction transaction = new RabbitMQEventTransaction();
+        for (int i = 0; i <= LIMIT; i++) {
+            transaction.published(observer, "exchange-" + i, 1);
+        }
+        // Past the limit a new destination is counted at once instead of kept
+        Assert.assertEquals(transaction.pending(), LIMIT);
+        // A destination already kept still aggregates
+        transaction.published(observer, "exchange-0", 1);
+        Assert.assertEquals(transaction.pending(), LIMIT);
+    }
+
+    @Test
     public void testTransactionalAckAllWithNothingOutstandingRecordsNothing() {
         RabbitMQEventObserver observer = observer();
         RabbitMQEventTransaction transaction = new RabbitMQEventTransaction();

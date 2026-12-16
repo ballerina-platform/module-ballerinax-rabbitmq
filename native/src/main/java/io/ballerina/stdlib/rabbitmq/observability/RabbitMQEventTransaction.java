@@ -26,6 +26,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.BooleanSupplier;
 
 /**
  * The publishes and settlements made in the current transaction of one channel. On a transacted channel the broker
@@ -47,18 +48,42 @@ public final class RabbitMQEventTransaction {
     private record Settlement(RabbitMQEventObserver observer, long deliveryTag, boolean multiple, String outcome) {
     }
 
-    // Publish count and bytes per observer and exchange: bounded by the exchanges used, not the messages sent
+    // Publish count and bytes per observer and exchange: bounded by the exchanges used, not the messages sent, and
+    // by the tracking limit
     private final Map<Publish, long[]> publishes = new LinkedHashMap<>();
     private final List<Settlement> settlements = new ArrayList<>();
+    // Whether the transacted channel is open, once followed: an operation recorded after it shut down belongs to
+    // discarded work
+    private volatile BooleanSupplier channelOpen = () -> true;
+    // Set while a commit or rollback runs, so a shutdown in that window leaves the batch to its outcome
+    private boolean ending = false;
 
     /**
-     * Records a message published in the transaction.
+     * Records a message published in the transaction. Past the tracking limit of distinct destinations, a publish
+     * is counted at once rather than at the commit.
      */
-    public synchronized void published(RabbitMQEventObserver observer, String exchange, long bytes) {
+    public void published(RabbitMQEventObserver observer, String exchange, long bytes) {
+        boolean kept = false;
         try {
-            long[] totals = publishes.computeIfAbsent(new Publish(observer, exchange), key -> new long[2]);
-            totals[0]++;
-            totals[1] += bytes;
+            synchronized (this) {
+                if (!accepting()) {
+                    return;
+                }
+                Publish key = new Publish(observer, exchange);
+                long[] totals = publishes.get(key);
+                if (totals == null && publishes.size() < RabbitMQEventConstants.MAX_TRACKED_DELIVERIES) {
+                    totals = new long[2];
+                    publishes.put(key, totals);
+                }
+                if (totals != null) {
+                    totals[0]++;
+                    totals[1] += bytes;
+                    kept = true;
+                }
+            }
+            if (!kept) {
+                observer.published(exchange, true, bytes);
+            }
         } catch (Throwable t) {
             log.debug("Failed to record a publish of a RabbitMQ transaction", t);
         }
@@ -81,6 +106,9 @@ public final class RabbitMQEventTransaction {
                 }
             }
             synchronized (this) {
+                if (!accepting()) {
+                    return;
+                }
                 if (settlements.size() < RabbitMQEventConstants.MAX_TRACKED_DELIVERIES) {
                     settlements.add(new Settlement(observer, upTo, multiple, outcome));
                     kept = true;
@@ -92,6 +120,20 @@ public final class RabbitMQEventTransaction {
         } catch (Throwable t) {
             log.debug("Failed to record a settlement of a RabbitMQ transaction", t);
         }
+    }
+
+    // Called with the lock held. An operation that read this transaction before its channel shut down, and records
+    // after the discard, belongs to work the broker dropped; a recovered channel is open again and records normally.
+    private boolean accepting() {
+        return channelOpen.getAsBoolean();
+    }
+
+    /**
+     * Marks the start of a commit or rollback. A shutdown from now until {@link #end} does not discard the batch:
+     * if the broker committed it, the commit counts it.
+     */
+    public synchronized void ending() {
+        ending = true;
     }
 
     /**
@@ -108,6 +150,7 @@ public final class RabbitMQEventTransaction {
             endedSettlements = new ArrayList<>(settlements);
             publishes.clear();
             settlements.clear();
+            ending = false;
         }
         if (!committed) {
             return;
@@ -134,10 +177,11 @@ public final class RabbitMQEventTransaction {
     /**
      * Discards the current transaction's operations whenever the channel shuts down, as the broker does.
      */
-    public void discardOnShutdown(Channel channel) {
+    public void discardOnShutdown(Channel transactedChannel) {
         try {
-            if (channel != null) {
-                channel.addShutdownListener(cause -> discard());
+            if (transactedChannel != null) {
+                this.channelOpen = transactedChannel::isOpen;
+                transactedChannel.addShutdownListener(cause -> discard());
             }
         } catch (Throwable t) {
             log.debug("Failed to follow the shutdown of a RabbitMQ transacted channel", t);
@@ -148,8 +192,12 @@ public final class RabbitMQEventTransaction {
      * Drops the operations of the current transaction without counting them: the broker discards a channel's
      * uncommitted publishes and acks when the channel shuts down. The acknowledged messages are released with the
      * channel, and the delivery tags of a recovered channel restart, so an old settlement must not apply to them.
+     * During a commit or rollback the batch is left to its outcome instead.
      */
     public synchronized void discard() {
+        if (ending) {
+            return;
+        }
         publishes.clear();
         settlements.clear();
     }

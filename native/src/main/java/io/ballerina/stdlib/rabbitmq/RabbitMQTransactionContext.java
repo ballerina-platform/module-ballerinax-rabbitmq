@@ -76,6 +76,7 @@ public class RabbitMQTransactionContext implements BallerinaTransactionContext {
 
     private void end(boolean commit) {
         boolean failed = true;
+        events.ending();
         try {
             if (commit) {
                 channel.txCommit();
