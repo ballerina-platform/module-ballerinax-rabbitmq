@@ -165,7 +165,7 @@ public class MessageDispatcher {
         }
         RabbitMQResourceCallback callback = new RabbitMQResourceCallback(countDownLatch, channel, queueName,
                 message.length, properties.getReplyTo(), envelope.getExchange(), properties.getCorrelationId(),
-                observerContext, observer);
+                observerContext, observer, listenerObj);
         try {
             if (isRequest) {
                 MethodType onRequestFunction = getAttachedFunctionType(service, FUNC_ON_REQUEST);

@@ -393,6 +393,19 @@ public class RabbitMQEventObserverTest {
     }
 
     @Test
+    public void testReplyOnATransactedChannelWaitsForTheCommit() {
+        RabbitMQEventObserver observer = observer();
+        RabbitMQEventTransaction transaction = new RabbitMQEventTransaction();
+        observer.internallyPublished("replies", 10, System.nanoTime(), true, null, transaction);
+        Assert.assertEquals(transaction.pending(), 1, "A reply the broker holds is counted at the commit.");
+        // A failed reply never reached the broker, so it is counted at once
+        observer.internallyPublished("replies", 0, System.nanoTime(), false, new IOException("gone"), transaction);
+        Assert.assertEquals(transaction.pending(), 1);
+        transaction.end(true, false);
+        Assert.assertEquals(transaction.pending(), 0);
+    }
+
+    @Test
     public void testRuntimeContextGetsTheConnectorTags() {
         RabbitMQEventObserver observer = observer();
         ObserverContext context = new ObserverContext();

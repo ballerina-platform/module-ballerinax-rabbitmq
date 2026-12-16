@@ -214,6 +214,17 @@ public final class RabbitMQEventObserver {
      * Records a publish the connector makes on its own, such as the reply to an {@code onRequest} handler.
      */
     public void internallyPublished(String exchange, long bytes, long startNanos, boolean success, Throwable error) {
+        internallyPublished(exchange, bytes, startNanos, success, error, null);
+    }
+
+    /**
+     * Records a publish the connector makes on its own on a channel that may be in transaction mode. The call is
+     * timed at once; a successful publish on a transacted channel is counted when the transaction commits.
+     *
+     * @param transaction the channel's broker transaction when the publish was sent, or {@code null}
+     */
+    public void internallyPublished(String exchange, long bytes, long startNanos, boolean success, Throwable error,
+                                    RabbitMQEventTransaction transaction) {
         if (!enabled) {
             return;
         }
@@ -226,7 +237,11 @@ public final class RabbitMQEventObserver {
         } catch (Throwable t) {
             log.debug("Failed to record a RabbitMQ reply", t);
         }
-        published(exchange, success, bytes);
+        if (success && transaction != null) {
+            transaction.published(this, exchange, bytes);
+        } else {
+            published(exchange, success, bytes);
+        }
     }
 
     /**
