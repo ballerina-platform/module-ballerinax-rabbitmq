@@ -294,6 +294,35 @@ public class RabbitMQEventObserverTest {
     }
 
     @Test
+    public void testChannelLossDuringTrackingDrainsTheDelivery() throws InterruptedException {
+        RabbitMQEventObserver observer = observer();
+        Thread[] loss = new Thread[1];
+        // The channel is lost while the delivery is checked: the loss runs on another thread from inside isOpen()
+        Channel channel = (Channel) Proxy.newProxyInstance(Channel.class.getClassLoader(),
+                new Class<?>[]{Channel.class}, (self, method, args) -> switch (method.getName()) {
+                    case "isOpen" -> {
+                        loss[0] = new Thread(observer::channelLost);
+                        loss[0].start();
+                        // Give the loss time to drain if it can get past the check: with the check outside the
+                        // tracking lock it drains first and the delivery is tracked after it
+                        loss[0].join(200);
+                        yield true;
+                    }
+                    case "addShutdownListener" -> null;
+                    case "hashCode" -> System.identityHashCode(self);
+                    case "equals" -> self == args[0];
+                    default -> throw new UnsupportedOperationException(method.getName());
+                });
+        observer.listen(null, channel);
+
+        observer.received("orders", 10, 1, false, null);
+        loss[0].join(5000);
+
+        Assert.assertFalse(loss[0].isAlive(), "The channel loss did not finish.");
+        Assert.assertEquals(observer.inflight(), 0, "A delivery checked while its channel was lost must be drained.");
+    }
+
+    @Test
     public void testTransactionalAckAllCoversOnlyEarlierDeliveries() {
         RabbitMQEventObserver observer = observer();
         observer.received("orders", 10, 1, false, null);

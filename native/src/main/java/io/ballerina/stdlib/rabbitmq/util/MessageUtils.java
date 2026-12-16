@@ -69,9 +69,10 @@ public class MessageUtils {
                 List<RabbitMQSpanLink> settled = RabbitMQTracingUtil.traceSettlement(channel,
                         RabbitMQObservabilityConstants.TYPE_LISTENER, RabbitMQObservabilityConstants.OUTCOME_ACCEPTED,
                         deliveryTag, multiple, environment);
-                RabbitMQUtils.handleTransaction(callerObj, environment, () -> settled);
+                // Recorded before enrolling the channel, which can fail after the broker already took the ack
                 ChannelUtils.recordSettlement(transaction, observer, deliveryTag, multiple,
                         RabbitMQEventConstants.OUTCOME_ACCEPTED);
+                RabbitMQUtils.handleTransaction(callerObj, environment, () -> settled);
             } catch (IOException | AlreadyClosedException exception) {
                 RabbitMQMetricsUtil.reportError(channel, RabbitMQObservabilityConstants.ERROR_TYPE_ACK);
                 observer.ackFailed(deliveryTag, multiple);
@@ -104,9 +105,9 @@ public class MessageUtils {
                 List<RabbitMQSpanLink> settled = RabbitMQTracingUtil.traceSettlement(channel,
                         RabbitMQObservabilityConstants.TYPE_LISTENER, RabbitMQTracingUtil.nackOutcome(requeue),
                         deliveryTag, multiple, environment);
-                RabbitMQUtils.handleTransaction(callerObj, environment, () -> settled);
                 ChannelUtils.recordSettlement(transaction, observer, deliveryTag, multiple,
                         ChannelUtils.nackOutcome(requeue));
+                RabbitMQUtils.handleTransaction(callerObj, environment, () -> settled);
             } catch (IOException | AlreadyClosedException exception) {
                 RabbitMQMetricsUtil.reportError(channel, RabbitMQObservabilityConstants.ERROR_TYPE_NACK);
                 observer.ackFailed(deliveryTag, multiple);

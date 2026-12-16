@@ -262,14 +262,13 @@ public final class RabbitMQEventObserver {
     }
 
     void track(long deliveryTag, Delivery delivery) {
-        // A delivery the client still dispatches after its channel was lost is already back in the queue
-        Channel deliveryChannel = channel;
-        if (deliveryChannel != null && !deliveryChannel.isOpen()) {
-            return;
-        }
         boolean tracked;
         synchronized (trackingLock) {
-            if (closed) {
+            // A delivery the client still dispatches after its channel was lost is already back in the queue. Checked
+            // under the lock that channelLost() drains with: the client marks the channel closed before it calls the
+            // shutdown listener, so a delivery is either seen as lost here or drained there, never left behind.
+            Channel deliveryChannel = channel;
+            if (closed || (deliveryChannel != null && !deliveryChannel.isOpen())) {
                 return;
             }
             highestTag = Math.max(highestTag, deliveryTag);
