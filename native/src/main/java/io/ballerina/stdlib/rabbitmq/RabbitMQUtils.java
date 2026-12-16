@@ -39,6 +39,7 @@ import io.ballerina.runtime.api.values.BMap;
 import io.ballerina.runtime.api.values.BObject;
 import io.ballerina.runtime.api.values.BString;
 import io.ballerina.runtime.api.values.BTypedesc;
+import io.ballerina.runtime.observability.ObserveUtils;
 import io.ballerina.runtime.transactions.TransactionResourceManager;
 import io.ballerina.stdlib.constraint.Constraints;
 import io.ballerina.stdlib.rabbitmq.observability.RabbitMQEventTransaction;
@@ -147,6 +148,9 @@ public class RabbitMQUtils {
      * at that point.
      */
     public static RabbitMQEventTransaction eventTransactionOf(BObject objectValue) {
+        if (!ObserveUtils.isMetricsEnabled()) {
+            return null;
+        }
         try {
             Object transactionContext = objectValue.getNativeData(RabbitMQConstants.RABBITMQ_TRANSACTION_CONTEXT);
             return transactionContext instanceof RabbitMQTransactionContext context && context.isTransactional()

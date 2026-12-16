@@ -20,6 +20,7 @@ package io.ballerina.stdlib.rabbitmq;
 
 import com.rabbitmq.client.Channel;
 import io.ballerina.runtime.api.Environment;
+import io.ballerina.runtime.observability.ObserveUtils;
 import io.ballerina.runtime.transactions.BallerinaTransactionContext;
 import io.ballerina.runtime.transactions.TransactionLocalContext;
 import io.ballerina.runtime.transactions.TransactionResourceManager;
@@ -58,7 +59,9 @@ public class RabbitMQTransactionContext implements BallerinaTransactionContext {
         this.channel = channel;
         this.connectorId = connectorId;
         this.trace = new RabbitMQTransactionTrace(type);
-        events.discardOnShutdown(channel);
+        if (ObserveUtils.isMetricsEnabled()) {
+            events.discardOnShutdown(channel);
+        }
     }
 
     @Override
