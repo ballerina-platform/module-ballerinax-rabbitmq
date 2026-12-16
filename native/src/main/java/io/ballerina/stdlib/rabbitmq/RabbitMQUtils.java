@@ -41,6 +41,7 @@ import io.ballerina.runtime.api.values.BString;
 import io.ballerina.runtime.api.values.BTypedesc;
 import io.ballerina.runtime.transactions.TransactionResourceManager;
 import io.ballerina.stdlib.constraint.Constraints;
+import io.ballerina.stdlib.rabbitmq.observability.RabbitMQEventTransaction;
 import io.ballerina.stdlib.rabbitmq.observability.RabbitMQSpanLink;
 import org.ballerinalang.langlib.value.CloneReadOnly;
 
@@ -136,6 +137,15 @@ public class RabbitMQUtils {
                 transactionContext.addSpanLinks(environment, operationLinks);
             }
         }
+    }
+
+    /**
+     * Returns the metrics of the transaction an operation on this object belongs to, or {@code null} outside a
+     * transaction.
+     */
+    public static RabbitMQEventTransaction eventTransactionOf(BObject objectValue) {
+        RabbitMQTransactionContext transactionContext = transactionContextOf(objectValue);
+        return transactionContext == null ? null : transactionContext.events();
     }
 
     private static RabbitMQTransactionContext transactionContextOf(BObject objectValue) {

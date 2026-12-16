@@ -23,6 +23,7 @@ import io.ballerina.runtime.api.Environment;
 import io.ballerina.runtime.transactions.BallerinaTransactionContext;
 import io.ballerina.runtime.transactions.TransactionLocalContext;
 import io.ballerina.runtime.transactions.TransactionResourceManager;
+import io.ballerina.stdlib.rabbitmq.observability.RabbitMQEventTransaction;
 import io.ballerina.stdlib.rabbitmq.observability.RabbitMQSpanLink;
 import io.ballerina.stdlib.rabbitmq.observability.RabbitMQTransactionTrace;
 
@@ -41,6 +42,7 @@ public class RabbitMQTransactionContext implements BallerinaTransactionContext {
     private final Channel channel;
     private final String connectorId;
     private final RabbitMQTransactionTrace trace;
+    private final RabbitMQEventTransaction events = new RabbitMQEventTransaction();
 
     /**
      * Initializes the rabbitmq transaction context.
@@ -79,7 +81,12 @@ public class RabbitMQTransactionContext implements BallerinaTransactionContext {
             throw RabbitMQUtils.returnErrorValue(message + exception.getMessage());
         } finally {
             trace.finish(channel, commit, failed);
+            events.end(commit, failed);
         }
+    }
+
+    RabbitMQEventTransaction events() {
+        return events;
     }
 
     @Override

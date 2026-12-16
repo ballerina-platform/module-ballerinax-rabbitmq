@@ -36,9 +36,14 @@ import io.ballerina.runtime.api.values.BTypedesc;
 import io.ballerina.stdlib.rabbitmq.RabbitMQConstants;
 import io.ballerina.stdlib.rabbitmq.RabbitMQTransactionContext;
 import io.ballerina.stdlib.rabbitmq.RabbitMQUtils;
+import io.ballerina.stdlib.rabbitmq.observability.RabbitMQEventConstants;
+import io.ballerina.stdlib.rabbitmq.observability.RabbitMQEventObserver;
+import io.ballerina.stdlib.rabbitmq.observability.RabbitMQEventTransaction;
 import io.ballerina.stdlib.rabbitmq.observability.RabbitMQMetricsUtil;
 import io.ballerina.stdlib.rabbitmq.observability.RabbitMQObservabilityConstants;
 import io.ballerina.stdlib.rabbitmq.observability.RabbitMQTracingUtil;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.util.HashMap;
@@ -62,6 +67,9 @@ import static io.ballerina.stdlib.rabbitmq.RabbitMQUtils.validateConstraints;
  * @since 0.995.0
  */
 public class ChannelUtils {
+    // Observability never fails a messaging call: what it throws is logged here
+    private static final Logger LOG = LoggerFactory.getLogger(ChannelUtils.class);
+
     public static Object createChannel(BString host, long port, BObject channelObj,
                                        BMap<BString, Object> connectionConfig) {
         Object result = ConnectionUtils.createConnection(host, port, connectionConfig);
@@ -77,6 +85,8 @@ public class ChannelUtils {
                 channelObj.addNativeData(RabbitMQConstants.RABBITMQ_TRANSACTION_CONTEXT,
                         new RabbitMQTransactionContext(channel, connectorId,
                                 RabbitMQObservabilityConstants.TYPE_CLIENT));
+                RabbitMQEventObserver.attach(channelObj, RabbitMQEventConstants.TYPE_CLIENT, host.getValue(), port,
+                        connection, channel);
                 return null;
             } catch (IOException exception) {
                 RabbitMQMetricsUtil.reportError(connection, RabbitMQObservabilityConstants.ERROR_TYPE_CHANNEL_CREATE);
@@ -94,6 +104,8 @@ public class ChannelUtils {
         boolean autoDelete = false;
         Map<String, Object> argumentsMap = new HashMap<>();
         Channel channel = (Channel) clientObj.getNativeData(RabbitMQConstants.CHANNEL_NATIVE_OBJECT);
+        RabbitMQEventObserver.of(clientObj).tagRuntimeCall(environment,
+                RabbitMQEventObserver.queueTemplate(queueName.getValue()));
         try {
             if (queueConfig != null) {
                 @SuppressWarnings(RabbitMQConstants.UNCHECKED)
@@ -137,8 +149,11 @@ public class ChannelUtils {
         }
     }
 
-    public static Object queueAutoGenerate(BObject clientObj) {
+    public static Object queueAutoGenerate(Environment environment, BObject clientObj) {
         Channel channel = (Channel) clientObj.getNativeData(RabbitMQConstants.CHANNEL_NATIVE_OBJECT);
+        // The queue is named by the server, so every one of them shares the amq.gen-* template
+        RabbitMQEventObserver.of(clientObj).tagRuntimeCall(environment,
+                RabbitMQEventObserver.queueTemplate("amq.gen-"));
         try {
             AMQP.Queue.DeclareOk result = channel.queueDeclare();
             return StringUtils.fromString(result.getQueue());
@@ -152,16 +167,28 @@ public class ChannelUtils {
     public static Object consumeMessage(Environment environment, BObject clientObj, BString queueName,
                                         boolean ackMode, BTypedesc bTypedesc) {
         Channel channel = (Channel) clientObj.getNativeData(RabbitMQConstants.CHANNEL_NATIVE_OBJECT);
+        RabbitMQEventObserver observer = RabbitMQEventObserver.of(clientObj);
+        observer.tagRuntimeCall(environment, RabbitMQEventObserver.queueTemplate(queueName.getValue()));
         try {
             GetResponse response = channel.basicGet(queueName.getValue(), ackMode);
             RabbitMQTracingUtil.traceClientReceive(environment, channel, queueName.getValue(), response, ackMode);
             if (Objects.isNull(response)) {
                 return RabbitMQUtils.returnErrorValue("No messages are found in the queue.");
             }
+            observer.received(queueName.getValue(), response.getBody().length,
+                    response.getEnvelope().getDeliveryTag(), ackMode, null);
             boolean constraintValidation = (boolean) clientObj.getNativeData(CONSTRAINT_VALIDATION);
-            Object message = createAndPopulateMessageRecord(response.getBody(), response.getEnvelope(),
-                    response.getProps(), getRecordType(bTypedesc));
-            validateConstraints(message, getElementTypeDescFromArrayTypeDesc(bTypedesc), constraintValidation);
+            long bindStart = System.nanoTime();
+            Object message;
+            try {
+                message = createAndPopulateMessageRecord(response.getBody(), response.getEnvelope(),
+                        response.getProps(), getRecordType(bTypedesc));
+                validateConstraints(message, getElementTypeDescFromArrayTypeDesc(bTypedesc), constraintValidation);
+            } catch (BError bindingError) {
+                observer.bound(queueName.getValue(), null, bindingError, System.nanoTime() - bindStart);
+                throw bindingError;
+            }
+            observer.bound(queueName.getValue(), null, null, System.nanoTime() - bindStart);
             return message;
         } catch (IOException | ShutdownSignalException e) {
             RabbitMQMetricsUtil.reportError(channel, RabbitMQObservabilityConstants.ERROR_TYPE_BASIC_GET);
@@ -176,15 +203,27 @@ public class ChannelUtils {
     public static Object consumePayload(Environment environment, BObject clientObj, BString queueName,
                                         boolean ackMode, BTypedesc bTypedesc) {
         Channel channel = (Channel) clientObj.getNativeData(RabbitMQConstants.CHANNEL_NATIVE_OBJECT);
+        RabbitMQEventObserver observer = RabbitMQEventObserver.of(clientObj);
+        observer.tagRuntimeCall(environment, RabbitMQEventObserver.queueTemplate(queueName.getValue()));
         try {
             GetResponse response = channel.basicGet(queueName.getValue(), ackMode);
             RabbitMQTracingUtil.traceClientReceive(environment, channel, queueName.getValue(), response, ackMode);
             if (Objects.isNull(response)) {
                 return RabbitMQUtils.returnErrorValue("No messages are found in the queue.");
             }
+            observer.received(queueName.getValue(), response.getBody().length,
+                    response.getEnvelope().getDeliveryTag(), ackMode, null);
             boolean constraintValidation = (boolean) clientObj.getNativeData(CONSTRAINT_VALIDATION);
-            Object payload = createPayload(response.getBody(), bTypedesc.getDescribingType());
-            validateConstraints(payload, getElementTypeDescFromArrayTypeDesc(bTypedesc), constraintValidation);
+            long bindStart = System.nanoTime();
+            Object payload;
+            try {
+                payload = createPayload(response.getBody(), bTypedesc.getDescribingType());
+                validateConstraints(payload, getElementTypeDescFromArrayTypeDesc(bTypedesc), constraintValidation);
+            } catch (BError bindingError) {
+                observer.bound(queueName.getValue(), null, bindingError, System.nanoTime() - bindStart);
+                throw bindingError;
+            }
+            observer.bound(queueName.getValue(), null, null, System.nanoTime() - bindStart);
             return payload;
         } catch (IOException | ShutdownSignalException e) {
             RabbitMQMetricsUtil.reportError(channel, RabbitMQObservabilityConstants.ERROR_TYPE_BASIC_GET);
@@ -203,16 +242,60 @@ public class ChannelUtils {
             : (long) ackTarget;
         
         Channel channel = (Channel) clientObj.getNativeData(RabbitMQConstants.CHANNEL_NATIVE_OBJECT);
+        RabbitMQEventObserver observer = RabbitMQEventObserver.of(clientObj);
+        observer.tagRuntimeCall(environment, observer.destinationOf(deliveryTag));
         try {
             channel.basicAck(deliveryTag, multiple);
             RabbitMQMetricsUtil.reportAcknowledgement(channel, RabbitMQObservabilityConstants.ACK);
             RabbitMQTracingUtil.traceSettlement(channel, RabbitMQObservabilityConstants.TYPE_CLIENT,
                     RabbitMQObservabilityConstants.OUTCOME_ACCEPTED, deliveryTag, multiple, environment);
+            recordSettlement(clientObj, observer, deliveryTag, multiple, RabbitMQEventConstants.OUTCOME_ACCEPTED);
         } catch (IOException | ShutdownSignalException exception) {
             RabbitMQMetricsUtil.reportError(channel, RabbitMQObservabilityConstants.ERROR_TYPE_ACK);
+            observer.ackFailed(deliveryTag, multiple);
             return RabbitMQUtils.returnErrorValue(RabbitMQConstants.ACK_ERROR + exception.getMessage());
         }
         return null;
+    }
+
+    /**
+     * Records a successful basicAck or basicNack: at once, or when its transaction commits.
+     */
+    public static void recordSettlement(BObject owner, RabbitMQEventObserver observer, long deliveryTag,
+                                        boolean multiple, String outcome) {
+        try {
+            RabbitMQEventTransaction transaction = RabbitMQUtils.eventTransactionOf(owner);
+            if (transaction != null) {
+                transaction.settled(observer, deliveryTag, multiple, outcome);
+            } else {
+                observer.settled(deliveryTag, multiple, outcome);
+            }
+        } catch (Throwable t) {
+            LOG.debug("Failed to record a RabbitMQ settlement", t);
+        }
+    }
+
+    /**
+     * Records a successful publish: at once, or when its transaction commits.
+     */
+    private static void recordPublish(BObject owner, RabbitMQEventObserver observer, String exchange, long bytes) {
+        try {
+            RabbitMQEventTransaction transaction = RabbitMQUtils.eventTransactionOf(owner);
+            if (transaction != null) {
+                transaction.published(observer, exchange, bytes);
+            } else {
+                observer.published(exchange, true, bytes);
+            }
+        } catch (Throwable t) {
+            LOG.debug("Failed to record a RabbitMQ publish", t);
+        }
+    }
+
+    /**
+     * Records a nack outcome: requeued messages are released, the others rejected.
+     */
+    public static String nackOutcome(boolean requeue) {
+        return requeue ? RabbitMQEventConstants.OUTCOME_RELEASED : RabbitMQEventConstants.OUTCOME_REJECTED;
     }
 
     public static Object basicNack(Environment environment, BObject clientObj, Object ackTarget,
@@ -221,13 +304,17 @@ public class ChannelUtils {
             ? ((BMap) ackTarget).getIntValue(RabbitMQConstants.DELIVERY_TAG)
             : (long) ackTarget;
         Channel channel = (Channel) clientObj.getNativeData(RabbitMQConstants.CHANNEL_NATIVE_OBJECT);
+        RabbitMQEventObserver observer = RabbitMQEventObserver.of(clientObj);
+        observer.tagRuntimeCall(environment, observer.destinationOf(deliveryTag));
         try {
             channel.basicNack(deliveryTag, multiple, requeue);
             RabbitMQMetricsUtil.reportAcknowledgement(channel, RabbitMQObservabilityConstants.NACK);
             RabbitMQTracingUtil.traceSettlement(channel, RabbitMQObservabilityConstants.TYPE_CLIENT,
                     RabbitMQTracingUtil.nackOutcome(requeue), deliveryTag, multiple, environment);
+            recordSettlement(clientObj, observer, deliveryTag, multiple, nackOutcome(requeue));
         } catch (IOException | ShutdownSignalException exception) {
             RabbitMQMetricsUtil.reportError(channel, RabbitMQObservabilityConstants.ERROR_TYPE_NACK);
+            observer.ackFailed(deliveryTag, multiple);
             return RabbitMQUtils.returnErrorValue(RabbitMQConstants.NACK_ERROR
                                                           + exception.getMessage());
         }
@@ -240,6 +327,8 @@ public class ChannelUtils {
         boolean durable = true;
         boolean autoDelete = false;
         Map<String, Object> argumentsMap = null;
+        RabbitMQEventObserver.of(clientObj).tagRuntimeCall(environment,
+                RabbitMQEventObserver.exchangeTemplate(exchangeName.getValue()));
         RabbitMQTracingUtil.traceResourceInvocation(channel, environment);
         try {
             if (exchangeConfig != null) {
@@ -267,6 +356,8 @@ public class ChannelUtils {
     public static Object queueBind(Environment environment, BObject clientObj, BString queueName, BString exchangeName,
                                    BString bindingKey) {
         Channel channel = (Channel) clientObj.getNativeData(RabbitMQConstants.CHANNEL_NATIVE_OBJECT);
+        RabbitMQEventObserver.of(clientObj).tagRuntimeCall(environment,
+                RabbitMQEventObserver.queueTemplate(queueName.getValue()));
         try {
             channel.queueBind(queueName.getValue(), exchangeName.getValue(), bindingKey.getValue(), null);
             RabbitMQTracingUtil.traceResourceInvocation(channel, environment);
@@ -290,6 +381,8 @@ public class ChannelUtils {
         if (exchangeName != null) {
             defaultExchangeName = exchangeName.getValue();
         }
+        RabbitMQEventObserver observer = RabbitMQEventObserver.of(channelObj);
+        observer.tagRuntimeCall(environment, RabbitMQEventObserver.exchangeTemplate(defaultExchangeName));
         String correlationId = null;
         try {
             AMQP.BasicProperties.Builder builder = new AMQP.BasicProperties.Builder();
@@ -345,6 +438,7 @@ public class ChannelUtils {
             channel.basicPublish(defaultExchangeName, routingKey.getValue(), basicProps, messageContentBytes);
             RabbitMQMetricsUtil.reportPublish(channel, defaultExchangeName, routingKey.getValue(),
                                               messageContentBytes.length);
+            recordPublish(channelObj, observer, defaultExchangeName, messageContentBytes.length);
             RabbitMQTracingUtil.tracePublishResourceInvocation(channel, defaultExchangeName, routingKey.getValue(),
                                                                correlationId, messageContentBytes.length,
                                                                environment);
@@ -353,6 +447,7 @@ public class ChannelUtils {
                     () -> RabbitMQTracingUtil.publishLinks(environment, exchange, routingKey.getValue()));
         } catch (IOException | BError | ShutdownSignalException exception) {
             RabbitMQMetricsUtil.reportError(channel, RabbitMQObservabilityConstants.ERROR_TYPE_PUBLISH);
+            observer.published(defaultExchangeName, false, 0);
             return RabbitMQUtils.returnErrorValue("Error occurred while publishing the message: "
                                                           + exception.getMessage());
         }
@@ -362,6 +457,8 @@ public class ChannelUtils {
     public static Object queueDelete(Environment environment, BObject clientObj, BString queueName, boolean ifUnused,
                                      boolean ifEmpty) {
         Channel channel = (Channel) clientObj.getNativeData(RabbitMQConstants.CHANNEL_NATIVE_OBJECT);
+        RabbitMQEventObserver.of(clientObj).tagRuntimeCall(environment,
+                RabbitMQEventObserver.queueTemplate(queueName.getValue()));
         try {
             channel.queueDelete(queueName.getValue(), ifUnused, ifEmpty);
             RabbitMQMetricsUtil.reportQueueDeletion(channel, queueName.getValue());
@@ -376,6 +473,8 @@ public class ChannelUtils {
 
     public static Object exchangeDelete(Environment environment, BObject clientObj, BString exchangeName) {
         Channel channel = (Channel) clientObj.getNativeData(RabbitMQConstants.CHANNEL_NATIVE_OBJECT);
+        RabbitMQEventObserver.of(clientObj).tagRuntimeCall(environment,
+                RabbitMQEventObserver.exchangeTemplate(exchangeName.getValue()));
         try {
             channel.exchangeDelete(exchangeName.getValue());
             RabbitMQMetricsUtil.reportExchangeDeletion(channel, exchangeName.getValue());
@@ -390,6 +489,8 @@ public class ChannelUtils {
 
     public static Object queuePurge(Environment environment, BObject clientObj, BString queueName) {
         Channel channel = (Channel) clientObj.getNativeData(RabbitMQConstants.CHANNEL_NATIVE_OBJECT);
+        RabbitMQEventObserver.of(clientObj).tagRuntimeCall(environment,
+                RabbitMQEventObserver.queueTemplate(queueName.getValue()));
         try {
             channel.queuePurge(queueName.getValue());
             RabbitMQTracingUtil.traceQueueResourceInvocation(channel, queueName.getValue(), environment);
@@ -401,8 +502,9 @@ public class ChannelUtils {
         return null;
     }
 
-    public static Object close(BObject clientObj, Object closeCode, Object closeMessage) {
+    public static Object close(Environment environment, BObject clientObj, Object closeCode, Object closeMessage) {
         Channel channel = (Channel) clientObj.getNativeData(RabbitMQConstants.CHANNEL_NATIVE_OBJECT);
+        RabbitMQEventObserver.of(clientObj).tagRuntimeCall(environment, null);
         try {
             boolean validCloseCode = closeCode != null && RabbitMQUtils.checkIfInt(closeCode);
             boolean validCloseMessage = closeMessage != null && RabbitMQUtils.checkIfString(closeMessage);
@@ -416,12 +518,15 @@ public class ChannelUtils {
             RabbitMQMetricsUtil.reportError(channel, RabbitMQObservabilityConstants.ERROR_TYPE_CHANNEL_CLOSE);
             return RabbitMQUtils.returnErrorValue("Error occurred while closing the channel: "
                                                           + exception.getMessage());
+        } finally {
+            closedIfShut(clientObj, channel);
         }
         return null;
     }
 
-    public static Object abort(BObject clientObj, Object closeCode, Object closeMessage) {
+    public static Object abort(Environment environment, BObject clientObj, Object closeCode, Object closeMessage) {
         Channel channel = (Channel) clientObj.getNativeData(RabbitMQConstants.CHANNEL_NATIVE_OBJECT);
+        RabbitMQEventObserver.of(clientObj).tagRuntimeCall(environment, null);
         try {
             boolean validCloseCode = closeCode != null && RabbitMQUtils.checkIfInt(closeCode);
             boolean validCloseMessage = closeMessage != null && RabbitMQUtils.checkIfString(closeMessage);
@@ -436,6 +541,19 @@ public class ChannelUtils {
             RabbitMQMetricsUtil.reportError(channel, RabbitMQObservabilityConstants.ERROR_TYPE_ABORT);
             return RabbitMQUtils.
                     returnErrorValue("Error occurred while aborting the channel: " + exception.getMessage());
+        } finally {
+            closedIfShut(clientObj, channel);
+        }
+    }
+
+    // A client whose channel is shut is done: its unsettled messages go back to the queue and its link closes
+    private static void closedIfShut(BObject clientObj, Channel channel) {
+        try {
+            if (channel == null || !channel.isOpen()) {
+                RabbitMQEventObserver.of(clientObj).closed();
+            }
+        } catch (Throwable t) {
+            LOG.debug("Failed to record a closed RabbitMQ client", t);
         }
     }
 

@@ -1,0 +1,347 @@
+// Copyright (c) 2026 WSO2 LLC. (http://www.wso2.com).
+//
+// WSO2 LLC. licenses this file to you under the Apache License,
+// Version 2.0 (the "License"); you may not use this file except
+// in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied. See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+import ballerina/lang.runtime;
+import ballerina/observe;
+import ballerina/observe.mockextension;
+import ballerina/test;
+
+// Observability is on for the whole test run (tests/Config.toml): metrics stay in memory and spans go to the mock
+// tracer. Every name here is used only by this file, and metric series are shared with the rest of the suite, so
+// counts are asserted as changes from a baseline read before the test.
+
+const OBS_EXCHANGE = "ObsTestExchange";
+const OBS_QUEUE = "ObsTestQueue";
+const OBS_PULL_QUEUE = "ObsTestPullQueue";
+const OBS_BIND_QUEUE = "ObsTestBindQueue";
+const OBS_MESSAGES = 3;
+// Metric filters of this test's own series. Constants, so a filter can be extended with a spread.
+const LISTENER_QUEUE = {"type": "listener", "destination.template": OBS_QUEUE};
+const PULL_QUEUE = {"type": "client", "destination.template": OBS_PULL_QUEUE};
+const PULL_INFLIGHT = {...PULL_QUEUE, "inprogress.kind": "inflight"};
+
+const EVENT_TOTAL = "event_total";
+const EVENT_BYTES = "event_bytes_transferred_total";
+const EVENT_DATABINDING = "event_databinding_duration_seconds";
+const EVENT_INPROGRESS = "event_inprogress";
+const EVENT_LINKS = "event_links_active";
+
+final readonly & string[] IDENTITY_TAGS = ["module", "protocol", "type", "server.address", "server.port"];
+final readonly & string[] EVENT_TOTAL_TAGS = [...IDENTITY_TAGS, "destination.template", "destination.kind",
+    "consumer.group", "destination.partition", "event.stage", "event.outcome", "event.outcome_reason",
+    "handler.name", "event.type", "event.backfill"];
+final readonly & string[] EVENT_BYTES_TAGS = [...IDENTITY_TAGS, "destination.template", "destination.kind",
+    "direction"];
+final readonly & string[] EVENT_DATABINDING_TAGS = [...IDENTITY_TAGS, "destination.template", "destination.kind",
+    "handler.name", "error.type"];
+final readonly & string[] EVENT_INPROGRESS_TAGS = [...IDENTITY_TAGS, "destination.template", "destination.kind",
+    "consumer.group", "destination.partition", "inprogress.kind"];
+final readonly & string[] EVENT_LINKS_TAGS = [...IDENTITY_TAGS, "destination.template", "link.kind"];
+// Values of one message, which belong on spans and never on a metric
+final readonly & string[] EVENT_SCOPED_TAGS = ["event.id", "event.position", "event.size", "event.created",
+    "event.key", "event.correlation_id", "event.redelivery_count"];
+
+int obsHandled = 0;
+int obsBindHandled = 0;
+int obsBindLastPayload = -1;
+int obsBindErrors = 0;
+
+Service obsService =
+@ServiceConfig {
+    queueName: OBS_QUEUE,
+    autoAck: false
+}
+service object {
+    remote function onMessage(BytesMessage message, Caller caller) returns error? {
+        if message.content.length() > 0 {
+            obsHandled += 1;
+        }
+        check caller->basicAck();
+    }
+};
+
+Service obsBindService =
+@ServiceConfig {
+    queueName: OBS_BIND_QUEUE
+}
+service object {
+    remote function onMessage(int payload) {
+        // Only a payload that bound reaches here; the test sends none
+        obsBindLastPayload = payload;
+        obsBindHandled += 1;
+    }
+
+    remote function onError(BytesMessage message, Error err) {
+        if message.content.length() > 0 && err is PayloadBindingError {
+            obsBindErrors += 1;
+        }
+    }
+};
+
+@test:Config {
+    groups: ["observability"]
+}
+function testObservabilityListenerMetrics() returns error? {
+    Client publisher = check new (DEFAULT_HOST, DEFAULT_PORT);
+    check publisher->exchangeDeclare(OBS_EXCHANGE, DIRECT_EXCHANGE);
+    check publisher->queueDeclare(OBS_QUEUE);
+    check publisher->queuePurge(OBS_QUEUE);
+    check publisher->queueBind(OBS_QUEUE, OBS_EXCHANGE, OBS_QUEUE);
+
+    float receivedBefore = sumOf(EVENT_TOTAL, {...LISTENER_QUEUE, "event.stage": "received"});
+    float settledBefore = sumOf(EVENT_TOTAL, {...LISTENER_QUEUE, "event.stage": "settled",
+        "event.outcome": "accepted", "handler.name": "onMessage"});
+    float linksBefore = sumOf(EVENT_LINKS, {"type": "listener"});
+
+    Listener obsListener = check new (DEFAULT_HOST, DEFAULT_PORT);
+    test:assertEquals(sumOf(EVENT_LINKS, {"type": "listener"}), linksBefore + 1.0,
+            msg = "A new listener connection must count as an active link.");
+    check obsListener.attach(obsService);
+    check obsListener.'start();
+
+    foreach int i in 1 ... OBS_MESSAGES {
+        check publisher->publishMessage({content: string `obs-message-${i}`.toBytes(), exchange: OBS_EXCHANGE,
+            routingKey: OBS_QUEUE});
+    }
+    test:assertTrue(waitUntil(() => obsHandled >= OBS_MESSAGES), msg = "The listener did not get every message.");
+    test:assertTrue(waitUntil(() => sumOf(EVENT_TOTAL, {...LISTENER_QUEUE, "event.stage": "settled"})
+            >= settledBefore + <float>OBS_MESSAGES), msg = "The settlements were not counted.");
+
+    test:assertEquals(sumOf(EVENT_TOTAL, {"type": "client", "destination.template": OBS_EXCHANGE,
+        "destination.kind": "exchange", "event.stage": "published", "event.outcome": "success"}),
+            <float>OBS_MESSAGES, msg = "Each publish must count once.");
+    test:assertEquals(sumOf(EVENT_TOTAL, {...LISTENER_QUEUE, "event.stage": "received", "event.outcome": "success"})
+            - receivedBefore, <float>OBS_MESSAGES, msg = "Each delivery must count once.");
+    test:assertEquals(sumOf(EVENT_TOTAL, {...LISTENER_QUEUE, "event.stage": "settled", "event.outcome": "accepted",
+        "handler.name": "onMessage"}) - settledBefore, <float>OBS_MESSAGES, msg = "Each ack must count once.");
+    test:assertTrue(sumOf(EVENT_BYTES, {"destination.template": OBS_EXCHANGE, "direction": "outbound"}) > 0.0,
+            msg = "Outbound bytes were not counted.");
+    test:assertTrue(sumOf(EVENT_BYTES, {...LISTENER_QUEUE, "direction": "inbound"}) > 0.0,
+            msg = "Inbound bytes were not counted.");
+    test:assertTrue(findMetrics(EVENT_DATABINDING, {...LISTENER_QUEUE, "handler.name": "onMessage",
+        "error.type": "none"}).length() > 0, msg = "The listener's data binding was not timed.");
+    test:assertEquals(sumOf(EVENT_INPROGRESS, {...LISTENER_QUEUE, "inprogress.kind": "inflight"}), 0.0,
+            msg = "Acknowledged messages must leave the in-flight count.");
+
+    observe:Metric[] handlerRequests = findMetrics("requests_total", {"module": "rabbitmq", "type": "listener",
+        "destination.template": OBS_QUEUE});
+    test:assertTrue(handlerRequests.length() > 0, msg = "The handler's runtime metrics lack the connector tags.");
+    foreach observe:Metric metric in handlerRequests {
+        test:assertTrue(metric.tags.hasKey("protocol") && metric.tags.hasKey("host"),
+                msg = "The handler's runtime metrics lack the protocol or host tag.");
+    }
+    test:assertTrue(findMetrics("requests_total", {"module": "rabbitmq", "type": "client",
+        "destination.template": OBS_EXCHANGE}).length() > 0,
+            msg = "The publish calls' runtime metrics lack the connector tags.");
+
+    check obsListener.gracefulStop();
+    test:assertEquals(sumOf(EVENT_LINKS, {"type": "listener"}), linksBefore,
+            msg = "A stopped listener must not count as an active link.");
+    check publisher->close();
+}
+
+@test:Config {
+    groups: ["observability"]
+}
+function testObservabilityClientPullMetrics() returns error? {
+    Client puller = check new (DEFAULT_HOST, DEFAULT_PORT);
+    check puller->queueDeclare(OBS_PULL_QUEUE);
+    check puller->queuePurge(OBS_PULL_QUEUE);
+    float receivedBefore = sumOf(EVENT_TOTAL, {...PULL_QUEUE, "event.stage": "received"});
+    float acceptedBefore = sumOf(EVENT_TOTAL, {...PULL_QUEUE, "event.stage": "settled", "event.outcome": "accepted"});
+    float rejectedBefore = sumOf(EVENT_TOTAL, {...PULL_QUEUE, "event.stage": "settled", "event.outcome": "rejected"});
+    float releasedBefore = sumOf(EVENT_TOTAL, {...PULL_QUEUE, "event.stage": "settled", "event.outcome": "released"});
+    float inflightBefore = sumOf(EVENT_INPROGRESS, PULL_INFLIGHT);
+
+    foreach int i in 1 ... 3 {
+        check puller->publishMessage({content: string `pull-${i}`.toBytes(), routingKey: OBS_PULL_QUEUE});
+    }
+    BytesMessage first = check puller->consumeMessage(OBS_PULL_QUEUE, false);
+    BytesMessage second = check puller->consumeMessage(OBS_PULL_QUEUE, false);
+    BytesMessage third = check puller->consumeMessage(OBS_PULL_QUEUE, false);
+    test:assertEquals(sumOf(EVENT_INPROGRESS, PULL_INFLIGHT) - inflightBefore, 3.0,
+            msg = "Unacknowledged pulls must count in flight.");
+
+    check puller->basicAck(first);
+    check puller->basicNack(second, requeue = false);
+    test:assertEquals(sumOf(EVENT_INPROGRESS, PULL_INFLIGHT) - inflightBefore, 1.0,
+            msg = "Settled pulls must leave the in-flight count.");
+    test:assertEquals(sumOf(EVENT_TOTAL, {...PULL_QUEUE, "event.stage": "received"}) - receivedBefore, 3.0);
+    test:assertEquals(sumOf(EVENT_TOTAL, {...PULL_QUEUE, "event.stage": "settled", "event.outcome": "accepted"})
+            - acceptedBefore, 1.0, msg = "An ack must count as accepted.");
+    test:assertEquals(sumOf(EVENT_TOTAL, {...PULL_QUEUE, "event.stage": "settled", "event.outcome": "rejected"})
+            - rejectedBefore, 1.0, msg = "A nack without requeue must count as rejected.");
+    test:assertTrue(findMetrics(EVENT_DATABINDING, {...PULL_QUEUE, "handler.name": "none", "error.type": "none"})
+            .length() > 0, msg = "The client pull's data binding was not timed.");
+
+    // Closing the client gives the unsettled message back to the queue, and nothing counts it again
+    test:assertEquals(third.content, "pull-3".toBytes());
+    check puller->close();
+    test:assertEquals(sumOf(EVENT_INPROGRESS, PULL_INFLIGHT), inflightBefore,
+            msg = "A closed client must leave no message in flight.");
+    test:assertEquals(sumOf(EVENT_TOTAL, {...PULL_QUEUE, "event.stage": "settled", "event.outcome": "released"})
+            - releasedBefore, 1.0, msg = "A close must release the unsettled message once.");
+}
+
+@test:Config {
+    groups: ["observability"]
+}
+function testObservabilityBindingFailure() returns error? {
+    Client publisher = check new (DEFAULT_HOST, DEFAULT_PORT);
+    check publisher->queueDeclare(OBS_BIND_QUEUE);
+    check publisher->queuePurge(OBS_BIND_QUEUE);
+    Listener bindListener = check new (DEFAULT_HOST, DEFAULT_PORT);
+    check bindListener.attach(obsBindService);
+    check bindListener.'start();
+
+    check publisher->publishMessage({content: "not-an-int".toBytes(), routingKey: OBS_BIND_QUEUE});
+    test:assertTrue(waitUntil(() => obsBindErrors >= 1), msg = "onError did not get the binding failure.");
+    test:assertEquals(obsBindHandled, 0, msg = "A payload that cannot be bound must not reach onMessage.");
+    test:assertEquals(obsBindLastPayload, -1, msg = "onMessage must not get a value for an unbound payload.");
+    test:assertTrue(findMetrics(EVENT_DATABINDING, {"type": "listener", "destination.template": OBS_BIND_QUEUE,
+        "handler.name": "onMessage", "error.type": "PayloadBindingError"}).length() > 0,
+            msg = "The binding failure's error type was not recorded.");
+
+    check bindListener.gracefulStop();
+    check publisher->close();
+}
+
+@test:Config {
+    groups: ["observability"],
+    dependsOn: [testObservabilityListenerMetrics, testObservabilityClientPullMetrics,
+        testObservabilityBindingFailure]
+}
+function testObservabilityMetricTagSets() {
+    map<readonly & string[]> tagSets = {
+        [EVENT_TOTAL]: EVENT_TOTAL_TAGS,
+        [EVENT_BYTES]: EVENT_BYTES_TAGS,
+        [EVENT_DATABINDING]: EVENT_DATABINDING_TAGS,
+        [EVENT_INPROGRESS]: EVENT_INPROGRESS_TAGS,
+        [EVENT_LINKS]: EVENT_LINKS_TAGS
+    };
+    foreach [string, readonly & string[]] [name, expected] in tagSets.entries() {
+        observe:Metric[] metrics = findMetrics(name, {"module": "rabbitmq"});
+        test:assertTrue(metrics.length() > 0, msg = string `No ${name} series was found.`);
+        string[] expectedKeys = [...expected];
+        foreach observe:Metric metric in metrics {
+            test:assertEquals(metric.tags.keys().sort(), expectedKeys.sort(),
+                    msg = string `${name} has another tag set: ${metric.tags.toString()}`);
+        }
+    }
+    foreach observe:Metric metric in observe:getAllMetrics() {
+        foreach string tag in EVENT_SCOPED_TAGS {
+            test:assertFalse(metric.tags.hasKey(tag), msg = string `${metric.name} carries the event tag ${tag}.`);
+        }
+    }
+}
+
+// The mock tracer cannot return spans in a GraalVM native image, so the span tests run on the JVM only.
+@test:Config {
+    groups: ["observability", "observability-spans"],
+    dependsOn: [testObservabilityListenerMetrics]
+}
+function testObservabilityHandlerSpans() {
+    mockextension:Span[] spans = finishedSpans();
+    string[] publishSpanIds = from mockextension:Span span in spans
+        where span.operationName.endsWith("Client:publishMessage")
+            && span.tags["destination.template"] == OBS_EXCHANGE
+        select span.spanId;
+    mockextension:Span[] handlerSpans = from mockextension:Span span in spans
+        where span.operationName.endsWith(":onMessage") && span.tags["destination.template"] == OBS_QUEUE
+        select span;
+    test:assertEquals(publishSpanIds.length(), OBS_MESSAGES, msg = "Each publish must have a span.");
+    // Every delivery, not only the first, carries the connector's tags. The mock tracer propagates no trace context
+    // through message headers, so that a handler span is the child of its publish span is checked against Jaeger.
+    test:assertEquals(handlerSpans.length(), OBS_MESSAGES,
+            msg = string `Each delivery must have a handler span; spans seen: ${spanSummary(spans)}`);
+    foreach mockextension:Span span in handlerSpans {
+        test:assertEquals(span.tags["module"], "rabbitmq");
+        test:assertEquals(span.tags["type"], "listener");
+        test:assertEquals(span.tags["handler.name"], "onMessage");
+        test:assertTrue(span.tags.hasKey("event.position"), msg = "The handler span lacks the delivery tag.");
+    }
+    string[] handlerSpanIds = from mockextension:Span span in handlerSpans select span.spanId;
+    mockextension:Span[] ackSpans = from mockextension:Span span in spans
+        where span.operationName.endsWith("Caller:basicAck") && span.tags["event.stage"] == "settled"
+            && handlerSpanIds.indexOf(span.parentId) != ()
+        select span;
+    test:assertEquals(ackSpans.length(), OBS_MESSAGES, msg = "Each ack must be a settled child of its handler.");
+    foreach mockextension:Span span in ackSpans {
+        test:assertEquals(span.tags["event.outcome"], "accepted");
+    }
+}
+
+// Handler spans are filed under the generated name of their service, which depends on the order of every
+// service in the test package, and client spans under the calling module; read them all.
+isolated function finishedSpans() returns mockextension:Span[] {
+    mockextension:Span[] spans = [];
+    string[] serviceNames = ["Ballerina", "ballerinax/rabbitmq", "rabbitmq"];
+    foreach int i in 0 ... 63 {
+        serviceNames.push(string `ballerinax_rabbitmq_svc_${i}`);
+    }
+    foreach string serviceName in serviceNames {
+        spans.push(...mockextension:getFinishedSpans(serviceName));
+    }
+    return spans;
+}
+
+isolated function spanSummary(mockextension:Span[] spans) returns string {
+    string[] lines = from mockextension:Span span in spans
+        where span.operationName.includes("rabbitmq") || span.operationName.endsWith(":onMessage")
+        select string `${span.operationName}(${span.spanId}<-${span.parentId}, ${
+            span.tags["destination.template"] ?: "-"})`;
+    return string:'join("; ", ...lines);
+}
+
+function findMetrics(string name, map<string> tags) returns observe:Metric[] {
+    observe:Metric[] found = [];
+    foreach observe:Metric metric in observe:getAllMetrics() {
+        if metric.name == name && hasTags(metric.tags, tags) {
+            found.push(metric);
+        }
+    }
+    return found;
+}
+
+isolated function hasTags(map<string> actual, map<string> expected) returns boolean {
+    foreach [string, string] [key, value] in expected.entries() {
+        if actual[key] != value {
+            return false;
+        }
+    }
+    return true;
+}
+
+function sumOf(string name, map<string> tags) returns float {
+    float total = 0.0;
+    foreach observe:Metric metric in findMetrics(name, tags) {
+        int|float value = metric.value;
+        total += value is int ? <float>value : value;
+    }
+    return total;
+}
+
+function waitUntil(function () returns boolean condition, decimal timeoutSeconds = 15) returns boolean {
+    decimal waited = 0;
+    while !condition() {
+        if waited >= timeoutSeconds {
+            return false;
+        }
+        runtime:sleep(0.2);
+        waited += 0.2d;
+    }
+    return true;
+}

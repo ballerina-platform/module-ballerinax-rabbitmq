@@ -38,12 +38,16 @@ import io.ballerina.runtime.api.values.BObject;
 import io.ballerina.runtime.api.values.BString;
 import io.ballerina.runtime.observability.ObservabilityConstants;
 import io.ballerina.runtime.observability.ObserveUtils;
+import io.ballerina.runtime.observability.ObserverContext;
 import io.ballerina.stdlib.rabbitmq.observability.RabbitMQDeliveryObserverContext;
+import io.ballerina.stdlib.rabbitmq.observability.RabbitMQEventObserver;
 import io.ballerina.stdlib.rabbitmq.observability.RabbitMQMetricsUtil;
 import io.ballerina.stdlib.rabbitmq.observability.RabbitMQObservabilityConstants;
 import io.ballerina.stdlib.rabbitmq.observability.RabbitMQTracingUtil;
 import io.ballerina.stdlib.rabbitmq.util.ChannelUtils;
 import io.ballerina.stdlib.rabbitmq.util.ModuleUtils;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -79,6 +83,7 @@ import static io.ballerina.stdlib.rabbitmq.RabbitMQUtils.validateConstraints;
  * @since 0.995
  */
 public class MessageDispatcher {
+    private static final Logger LOG = LoggerFactory.getLogger(MessageDispatcher.class);
     private final String consumerTag;
     private final Channel channel;
     private final boolean autoAck;
@@ -86,6 +91,7 @@ public class MessageDispatcher {
     private final String queueName;
     private final BObject listenerObj;
     private final Runtime runtime;
+    private final RabbitMQEventObserver observer;
 
     public MessageDispatcher(BObject service, Channel channel, boolean autoAck, Runtime runtime,
                              BObject listener) {
@@ -96,6 +102,7 @@ public class MessageDispatcher {
         this.consumerTag = ChannelUtils.getConsumerTag(service);
         this.runtime = runtime;
         this.listenerObj = listener;
+        this.observer = RabbitMQEventObserver.of(listener);
     }
 
     private String getQueueNameFromConfig(BObject service) {
@@ -147,17 +154,18 @@ public class MessageDispatcher {
         CountDownLatch countDownLatch = new CountDownLatch(1);
         boolean isRequest = properties.getReplyTo() != null
                 && getAttachedFunctionType(service, FUNC_ON_REQUEST) != null;
-        RabbitMQDeliveryObserverContext observerContext = createObserverContext(
-                isRequest ? FUNC_ON_REQUEST : FUNC_ON_MESSAGE, message, envelope, properties);
+        String handlerName = isRequest ? FUNC_ON_REQUEST : FUNC_ON_MESSAGE;
+        observer.received(queueName, message.length, envelope.getDeliveryTag(), autoAck, handlerName);
+        ObserverContext observerContext = createObserverContext(handlerName, message, envelope, properties);
         if (!autoAck) {
             RabbitMQTracingUtil.trackDelivery(channel, queueName, envelope, properties);
-            if (observerContext != null) {
-                observerContext.trackSettlement();
+            if (observerContext instanceof RabbitMQDeliveryObserverContext deliveryObserverContext) {
+                deliveryObserverContext.trackSettlement();
             }
         }
         RabbitMQResourceCallback callback = new RabbitMQResourceCallback(countDownLatch, channel, queueName,
                 message.length, properties.getReplyTo(), envelope.getExchange(), properties.getCorrelationId(),
-                observerContext);
+                observerContext, observer);
         try {
             if (isRequest) {
                 MethodType onRequestFunction = getAttachedFunctionType(service, FUNC_ON_REQUEST);
@@ -193,6 +201,11 @@ public class MessageDispatcher {
         boolean constraintValidation = (boolean) listenerObj.getNativeData(CONSTRAINT_VALIDATION);
         Object[] arguments = new Object[parameters.length];
         int index = 0;
+        // Only binding is timed, not the type checks around it. A payload that cannot be bound goes to onError and
+        // the connector does not settle it (unlike Solace, which rejects it), so it is not counted rejected: with
+        // manual acknowledgement it stays in flight, as the broker still holds it unacknowledged.
+        long bindingNanos = 0;
+        boolean bound = false;
         for (Parameter parameter : parameters) {
             Type referredType = getReferredType(parameter.type);
             switch (referredType.getTag()) {
@@ -211,10 +224,19 @@ public class MessageDispatcher {
                             returnErrorValue("Invalid remote function signature");
                         }
                         messageExists = true;
-                        Object record = createAndPopulateMessageRecord(message, envelope,
-                                properties, referredType);
-                        validateConstraints(record, getElementTypeDescFromArrayTypeDesc(ValueCreator
-                                .createTypedescValue(parameter.type)), constraintValidation);
+                        long recordStart = System.nanoTime();
+                        Object record;
+                        try {
+                            record = createAndPopulateMessageRecord(message, envelope, properties, referredType);
+                            validateConstraints(record, getElementTypeDescFromArrayTypeDesc(ValueCreator
+                                    .createTypedescValue(parameter.type)), constraintValidation);
+                        } catch (BError bindingError) {
+                            observer.bound(queueName, remoteFunction.getName(), bindingError,
+                                    bindingNanos + System.nanoTime() - recordStart);
+                            throw bindingError;
+                        }
+                        bindingNanos += System.nanoTime() - recordStart;
+                        bound = true;
                         arguments[index++] = record;
                         break;
                     }
@@ -224,12 +246,25 @@ public class MessageDispatcher {
                         returnErrorValue("Invalid remote function signature");
                     }
                     payloadExists = true;
-                    Object value = createPayload(message, referredType);
-                    validateConstraints(value, getElementTypeDescFromArrayTypeDesc(ValueCreator
-                            .createTypedescValue(parameter.type)), constraintValidation);
+                    long payloadStart = System.nanoTime();
+                    Object value;
+                    try {
+                        value = createPayload(message, referredType);
+                        validateConstraints(value, getElementTypeDescFromArrayTypeDesc(ValueCreator
+                                .createTypedescValue(parameter.type)), constraintValidation);
+                    } catch (BError bindingError) {
+                        observer.bound(queueName, remoteFunction.getName(), bindingError,
+                                bindingNanos + System.nanoTime() - payloadStart);
+                        throw bindingError;
+                    }
+                    bindingNanos += System.nanoTime() - payloadStart;
+                    bound = true;
                     arguments[index++] = value;
                     break;
             }
+        }
+        if (bound) {
+            observer.bound(queueName, remoteFunction.getName(), null, bindingNanos);
         }
         return arguments;
     }
@@ -244,17 +279,18 @@ public class MessageDispatcher {
         callerObj.addNativeData(RabbitMQConstants.ACK_MODE, autoAck);
         callerObj.addNativeData(RabbitMQConstants.ACK_STATUS, false);
         callerObj.addNativeData(RabbitMQConstants.RABBITMQ_TRANSACTION_CONTEXT, transactionContext);
+        observer.shareWith(callerObj);
         return callerObj;
     }
 
     private void executeResourceOnMessage(RabbitMQResourceCallback callback,
-                                          RabbitMQDeliveryObserverContext observerContext, Type returnType,
+                                          ObserverContext observerContext, Type returnType,
                                           Object... args) {
         executeResource(RabbitMQConstants.FUNC_ON_MESSAGE, callback, observerContext, args);
     }
 
     private void executeResourceOnRequest(RabbitMQResourceCallback callback,
-                                          RabbitMQDeliveryObserverContext observerContext, Type returnType,
+                                          ObserverContext observerContext, Type returnType,
                                           Object... args) {
         executeResource(FUNC_ON_REQUEST, callback, observerContext, args);
     }
@@ -267,7 +303,7 @@ public class MessageDispatcher {
     }
 
     private void executeResource(String function, RabbitMQResourceCallback callback,
-                                 RabbitMQDeliveryObserverContext observerContext, Object... args) {
+                                 ObserverContext observerContext, Object... args) {
         ObjectType serviceType = (ObjectType) TypeUtils.getReferredType(TypeUtils.getType(service));
         Thread.startVirtualThread(() -> {
             Map<String, Object> properties = getProperties(function);
@@ -312,13 +348,25 @@ public class MessageDispatcher {
         }
     }
 
-    private RabbitMQDeliveryObserverContext createObserverContext(String function, byte[] message, Envelope envelope,
-                                                                  AMQP.BasicProperties properties) {
-        if (!ObserveUtils.isTracingEnabled()) {
+    // With tracing, the delivery context makes the handler span the publisher's child. With metrics only, a plain
+    // context carries the connector's tags onto the runtime's handler metrics; it gets no span, but no span is
+    // started on the strand either.
+    private ObserverContext createObserverContext(String function, byte[] message, Envelope envelope,
+                                                  AMQP.BasicProperties properties) {
+        if (!ObserveUtils.isObservabilityEnabled()) {
             return null;
         }
-        return new RabbitMQDeliveryObserverContext(channel, queueName, function, envelope, properties,
-                message.length);
+        try {
+            ObserverContext observerContext = ObserveUtils.isTracingEnabled()
+                    ? new RabbitMQDeliveryObserverContext(channel, queueName, function, envelope, properties,
+                            message.length)
+                    : new ObserverContext();
+            observer.tagHandlerContext(observerContext, RabbitMQEventObserver.queueTemplate(queueName), function);
+            return observerContext;
+        } catch (Throwable t) {
+            LOG.debug("Failed to create the observer context of a RabbitMQ handler", t);
+            return null;
+        }
     }
 
     private static MethodType getAttachedFunctionType(BObject serviceObject, String functionName) {

@@ -28,6 +28,8 @@ import io.ballerina.runtime.api.values.BObject;
 import io.ballerina.runtime.api.values.BString;
 import io.ballerina.stdlib.rabbitmq.RabbitMQConstants;
 import io.ballerina.stdlib.rabbitmq.RabbitMQUtils;
+import io.ballerina.stdlib.rabbitmq.observability.RabbitMQEventConstants;
+import io.ballerina.stdlib.rabbitmq.observability.RabbitMQEventObserver;
 import io.ballerina.stdlib.rabbitmq.observability.RabbitMQMetricsUtil;
 import io.ballerina.stdlib.rabbitmq.observability.RabbitMQObservabilityConstants;
 import io.ballerina.stdlib.rabbitmq.observability.RabbitMQSpanLink;
@@ -55,6 +57,8 @@ public class MessageUtils {
         } else if (ackMode) {
             return RabbitMQUtils.returnErrorValue(RabbitMQConstants.ACK_MODE_ERROR);
         } else {
+            RabbitMQEventObserver observer = RabbitMQEventObserver.of(callerObj);
+            observer.tagRuntimeCall(environment, observer.destinationOf(deliveryTag));
             try {
                 channel.basicAck(deliveryTag, multiple);
                 callerObj.addNativeData(RabbitMQConstants.ACK_STATUS, true);
@@ -63,8 +67,11 @@ public class MessageUtils {
                         RabbitMQObservabilityConstants.TYPE_LISTENER, RabbitMQObservabilityConstants.OUTCOME_ACCEPTED,
                         deliveryTag, multiple, environment);
                 RabbitMQUtils.handleTransaction(callerObj, environment, () -> settled);
+                ChannelUtils.recordSettlement(callerObj, observer, deliveryTag, multiple,
+                        RabbitMQEventConstants.OUTCOME_ACCEPTED);
             } catch (IOException | AlreadyClosedException exception) {
                 RabbitMQMetricsUtil.reportError(channel, RabbitMQObservabilityConstants.ERROR_TYPE_ACK);
+                observer.ackFailed(deliveryTag, multiple);
                 return RabbitMQUtils.returnErrorValue(RabbitMQConstants.ACK_ERROR + exception.getMessage());
             }
         }
@@ -84,6 +91,8 @@ public class MessageUtils {
             RabbitMQMetricsUtil.reportError(channel, RabbitMQObservabilityConstants.ERROR_TYPE_NACK);
             return RabbitMQUtils.returnErrorValue(RabbitMQConstants.ACK_MODE_ERROR);
         } else {
+            RabbitMQEventObserver observer = RabbitMQEventObserver.of(callerObj);
+            observer.tagRuntimeCall(environment, observer.destinationOf(deliveryTag));
             try {
                 channel.basicNack(deliveryTag, multiple, requeue);
                 callerObj.addNativeData(RabbitMQConstants.ACK_STATUS, true);
@@ -92,8 +101,11 @@ public class MessageUtils {
                         RabbitMQObservabilityConstants.TYPE_LISTENER, RabbitMQTracingUtil.nackOutcome(requeue),
                         deliveryTag, multiple, environment);
                 RabbitMQUtils.handleTransaction(callerObj, environment, () -> settled);
+                ChannelUtils.recordSettlement(callerObj, observer, deliveryTag, multiple,
+                        ChannelUtils.nackOutcome(requeue));
             } catch (IOException | AlreadyClosedException exception) {
                 RabbitMQMetricsUtil.reportError(channel, RabbitMQObservabilityConstants.ERROR_TYPE_NACK);
+                observer.ackFailed(deliveryTag, multiple);
                 return RabbitMQUtils.returnErrorValue(RabbitMQConstants.NACK_ERROR
                         + exception.getMessage());
             }
