@@ -338,6 +338,25 @@ public class RabbitMQEventObserverTest {
     }
 
     @Test
+    public void testChannelShutdownDiscardsTheUncommittedTransaction() {
+        FakeChannel channel = new FakeChannel();
+        RabbitMQEventObserver observer = observer();
+        observer.received("orders", 10, 1, false, null);
+        RabbitMQEventTransaction transaction = new RabbitMQEventTransaction();
+        transaction.discardOnShutdown(channel.proxy());
+        transaction.settled(observer, 1, false, RabbitMQEventConstants.OUTCOME_ACCEPTED);
+        transaction.published(observer, "events", 20);
+
+        // The broker drops uncommitted acks and publishes with the channel
+        channel.shutdown(false);
+        Assert.assertEquals(transaction.pending(), 0);
+        // A later commit on the recovered channel must not apply the dropped ack to a reused delivery tag
+        transaction.end(true, false);
+        Assert.assertEquals(observer.inflight(), 1);
+        transaction.discardOnShutdown(null);
+    }
+
+    @Test
     public void testTransactionalAckAllWithNothingOutstandingRecordsNothing() {
         RabbitMQEventObserver observer = observer();
         RabbitMQEventTransaction transaction = new RabbitMQEventTransaction();

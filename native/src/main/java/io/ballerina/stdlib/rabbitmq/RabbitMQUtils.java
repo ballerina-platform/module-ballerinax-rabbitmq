@@ -141,13 +141,16 @@ public class RabbitMQUtils {
 
     /**
      * Returns the metrics of the broker transaction an operation on this object belongs to, or {@code null} when
-     * the operation takes effect at once: outside a Ballerina transaction, or before an operation enrolled the
-     * channel in it. Call it before sending the operation, as the broker sees the channel's mode at that point.
+     * the operation takes effect at once because the channel never entered transaction mode. A channel stays in
+     * transaction mode after its Ballerina transaction ends, so an operation outside a Ballerina transaction can
+     * still wait for the next commit. Call it before sending the operation, as the broker sees the channel's mode
+     * at that point.
      */
     public static RabbitMQEventTransaction eventTransactionOf(BObject objectValue) {
         try {
-            RabbitMQTransactionContext transactionContext = transactionContextOf(objectValue);
-            return transactionContext != null && transactionContext.isEnrolled() ? transactionContext.events() : null;
+            Object transactionContext = objectValue.getNativeData(RabbitMQConstants.RABBITMQ_TRANSACTION_CONTEXT);
+            return transactionContext instanceof RabbitMQTransactionContext context && context.isTransactional()
+                    ? context.events() : null;
         } catch (Throwable t) {
             return null;
         }

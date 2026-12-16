@@ -43,6 +43,9 @@ public class RabbitMQTransactionContext implements BallerinaTransactionContext {
     private final String connectorId;
     private final RabbitMQTransactionTrace trace;
     private final RabbitMQEventTransaction events = new RabbitMQEventTransaction();
+    // Set once txSelect succeeded. AMQP 0-9-1 cannot take a channel out of transaction mode: after a commit or
+    // rollback the next transaction starts at once, so every later publish and ack waits for a commit.
+    private volatile boolean transactional = false;
 
     /**
      * Initializes the rabbitmq transaction context.
@@ -55,6 +58,7 @@ public class RabbitMQTransactionContext implements BallerinaTransactionContext {
         this.channel = channel;
         this.connectorId = connectorId;
         this.trace = new RabbitMQTransactionTrace(type);
+        events.discardOnShutdown(channel);
     }
 
     @Override
@@ -90,13 +94,11 @@ public class RabbitMQTransactionContext implements BallerinaTransactionContext {
     }
 
     /**
-     * Whether this channel takes part in the current Ballerina transaction: an operation selected the channel's
-     * transaction, so the commit or rollback ends what the broker holds for it.
+     * Whether the channel is in the broker's transaction mode, so a publish or ack sent now takes effect only at the
+     * next commit, in this Ballerina transaction or a later one.
      */
-    boolean isEnrolled() {
-        TransactionLocalContext transactionLocalContext =
-                TransactionResourceManager.getInstance().getCurrentTransactionContext();
-        return transactionLocalContext != null && transactionLocalContext.getTransactionContext(connectorId) == this;
+    boolean isTransactional() {
+        return transactional;
     }
 
     @Override
@@ -124,6 +126,7 @@ public class RabbitMQTransactionContext implements BallerinaTransactionContext {
         if (Objects.isNull(txContext)) {
             try {
                 channel.txSelect();
+                transactional = true;
             } catch (IOException exception) {
                 throw RabbitMQUtils.returnErrorValue("I/O Error occurred while initiating the transaction."
                         + exception.getMessage());

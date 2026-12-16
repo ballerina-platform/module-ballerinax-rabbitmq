@@ -18,6 +18,7 @@
 
 package io.ballerina.stdlib.rabbitmq.observability;
 
+import com.rabbitmq.client.Channel;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -30,7 +31,9 @@ import java.util.Map;
  * The publishes and settlements made in the current transaction of one channel. On a transacted channel the broker
  * applies them only when the transaction commits, so they are counted then: a commit counts them as they were
  * made, a failed commit counts the publishes failed and the messages released, and a rollback counts nothing. The
- * messages a rolled back transaction acknowledged stay unacknowledged on the channel, so they stay in flight.
+ * messages a rolled back transaction acknowledged stay unacknowledged on the channel, so they stay in flight. A
+ * channel stays in transaction mode once selected, so this also holds operations made outside a Ballerina
+ * transaction until the next commit, and the channel shutting down discards them.
  *
  * @since 3.8.0
  */
@@ -126,6 +129,29 @@ public final class RabbitMQEventTransaction {
         } catch (Throwable t) {
             log.debug("Failed to record the end of a RabbitMQ transaction", t);
         }
+    }
+
+    /**
+     * Discards the current transaction's operations whenever the channel shuts down, as the broker does.
+     */
+    public void discardOnShutdown(Channel channel) {
+        try {
+            if (channel != null) {
+                channel.addShutdownListener(cause -> discard());
+            }
+        } catch (Throwable t) {
+            log.debug("Failed to follow the shutdown of a RabbitMQ transacted channel", t);
+        }
+    }
+
+    /**
+     * Drops the operations of the current transaction without counting them: the broker discards a channel's
+     * uncommitted publishes and acks when the channel shuts down. The acknowledged messages are released with the
+     * channel, and the delivery tags of a recovered channel restart, so an old settlement must not apply to them.
+     */
+    public synchronized void discard() {
+        publishes.clear();
+        settlements.clear();
     }
 
     synchronized int pending() {
