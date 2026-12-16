@@ -68,14 +68,23 @@ public final class RabbitMQEventTransaction {
     public void settled(RabbitMQEventObserver observer, long deliveryTag, boolean multiple, String outcome) {
         boolean kept = false;
         try {
+            long upTo = deliveryTag;
+            if (multiple && deliveryTag == 0) {
+                // The broker settles the deliveries outstanding when the ack arrives, not those received before the
+                // commit, so the bound is fixed now
+                upTo = observer.highestDeliveryTag();
+                if (upTo < 0) {
+                    return;
+                }
+            }
             synchronized (this) {
                 if (settlements.size() < RabbitMQEventConstants.MAX_TRACKED_DELIVERIES) {
-                    settlements.add(new Settlement(observer, deliveryTag, multiple, outcome));
+                    settlements.add(new Settlement(observer, upTo, multiple, outcome));
                     kept = true;
                 }
             }
             if (!kept) {
-                observer.settled(deliveryTag, multiple, outcome);
+                observer.settled(upTo, multiple, outcome);
             }
         } catch (Throwable t) {
             log.debug("Failed to record a settlement of a RabbitMQ transaction", t);

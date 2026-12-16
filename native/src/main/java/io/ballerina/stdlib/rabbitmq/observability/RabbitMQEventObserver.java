@@ -79,6 +79,10 @@ public final class RabbitMQEventObserver {
     // Deliveries past the tracking limit: their settlement is still counted, without a destination
     private long untracked = 0;
     private long maxUntrackedTag = -1;
+    // The highest delivery tag handed out on the channel, tracked or not, so an ack of every delivery can be bounded
+    private long highestTag = -1;
+    // The channel the deliveries come from, so a delivery handled after the channel is lost is not tracked
+    private volatile Channel channel;
     // Set by close or stop, after which nothing is counted settled again
     private boolean closed = false;
 
@@ -151,6 +155,7 @@ public final class RabbitMQEventObserver {
             }
         }
         if (channel != null) {
+            this.channel = channel;
             // The broker requeues the unacknowledged messages of a channel that shuts down
             channel.addShutdownListener(cause -> {
                 if (!cause.isInitiatedByApplication()) {
@@ -257,11 +262,17 @@ public final class RabbitMQEventObserver {
     }
 
     void track(long deliveryTag, Delivery delivery) {
+        // A delivery the client still dispatches after its channel was lost is already back in the queue
+        Channel deliveryChannel = channel;
+        if (deliveryChannel != null && !deliveryChannel.isOpen()) {
+            return;
+        }
         boolean tracked;
         synchronized (trackingLock) {
             if (closed) {
                 return;
             }
+            highestTag = Math.max(highestTag, deliveryTag);
             if (unsettled.size() >= RabbitMQEventConstants.MAX_TRACKED_DELIVERIES
                     && !unsettled.containsKey(deliveryTag)) {
                 untracked++;
@@ -436,8 +447,20 @@ public final class RabbitMQEventObserver {
             }
             untracked = 0;
             maxUntrackedTag = -1;
+            // A recovered channel restarts its delivery tags
+            highestTag = -1;
         }
         return drained;
+    }
+
+    /**
+     * Returns the highest delivery tag handed out with manual acknowledgement and not drained since, or -1. An ack
+     * of every delivery (tag 0 with multiple) covers the deliveries up to it at the time the ack is sent.
+     */
+    long highestDeliveryTag() {
+        synchronized (trackingLock) {
+            return highestTag;
+        }
     }
 
     int inflight() {

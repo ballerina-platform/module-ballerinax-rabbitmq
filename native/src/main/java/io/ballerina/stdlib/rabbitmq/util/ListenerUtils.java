@@ -270,10 +270,14 @@ public class ListenerUtils {
                 RabbitMQMetricsUtil.reportConsumerClose(channel);
                 RabbitMQMetricsUtil.reportChannelClose(channel);
                 RabbitMQMetricsUtil.reportConnectionClose(connection);
-                RabbitMQEventObserver.of(listenerBObject).closed();
                 channel.close();
                 connection.close();
+                RabbitMQEventObserver.of(listenerBObject).closed();
             } catch (IOException | TimeoutException | ShutdownSignalException exception) {
+                // A stop that failed before the channel closed leaves the listener's metrics as they were
+                if (!channel.isOpen()) {
+                    RabbitMQEventObserver.of(listenerBObject).closed();
+                }
                 return RabbitMQUtils.returnErrorValue(RabbitMQConstants.CLOSE_CHANNEL_ERROR
                         + exception.getMessage());
             }
@@ -292,8 +296,8 @@ public class ListenerUtils {
             RabbitMQMetricsUtil.reportConsumerClose(channel);
             RabbitMQMetricsUtil.reportChannelClose(channel);
             RabbitMQMetricsUtil.reportConnectionClose(connection);
-            RabbitMQEventObserver.of(listenerBObject).closed();
             connection.abort();
+            RabbitMQEventObserver.of(listenerBObject).closed();
         }
         return null;
     }

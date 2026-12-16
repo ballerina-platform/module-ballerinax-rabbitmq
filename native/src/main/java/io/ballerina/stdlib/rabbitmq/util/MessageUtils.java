@@ -30,6 +30,7 @@ import io.ballerina.stdlib.rabbitmq.RabbitMQConstants;
 import io.ballerina.stdlib.rabbitmq.RabbitMQUtils;
 import io.ballerina.stdlib.rabbitmq.observability.RabbitMQEventConstants;
 import io.ballerina.stdlib.rabbitmq.observability.RabbitMQEventObserver;
+import io.ballerina.stdlib.rabbitmq.observability.RabbitMQEventTransaction;
 import io.ballerina.stdlib.rabbitmq.observability.RabbitMQMetricsUtil;
 import io.ballerina.stdlib.rabbitmq.observability.RabbitMQObservabilityConstants;
 import io.ballerina.stdlib.rabbitmq.observability.RabbitMQSpanLink;
@@ -59,6 +60,8 @@ public class MessageUtils {
         } else {
             RabbitMQEventObserver observer = RabbitMQEventObserver.of(callerObj);
             observer.tagRuntimeCall(environment, observer.destinationOf(deliveryTag));
+            // Read before the ack: the first operation of a transaction enrolls the channel only after it is sent
+            RabbitMQEventTransaction transaction = RabbitMQUtils.eventTransactionOf(callerObj);
             try {
                 channel.basicAck(deliveryTag, multiple);
                 callerObj.addNativeData(RabbitMQConstants.ACK_STATUS, true);
@@ -67,7 +70,7 @@ public class MessageUtils {
                         RabbitMQObservabilityConstants.TYPE_LISTENER, RabbitMQObservabilityConstants.OUTCOME_ACCEPTED,
                         deliveryTag, multiple, environment);
                 RabbitMQUtils.handleTransaction(callerObj, environment, () -> settled);
-                ChannelUtils.recordSettlement(callerObj, observer, deliveryTag, multiple,
+                ChannelUtils.recordSettlement(transaction, observer, deliveryTag, multiple,
                         RabbitMQEventConstants.OUTCOME_ACCEPTED);
             } catch (IOException | AlreadyClosedException exception) {
                 RabbitMQMetricsUtil.reportError(channel, RabbitMQObservabilityConstants.ERROR_TYPE_ACK);
@@ -93,6 +96,7 @@ public class MessageUtils {
         } else {
             RabbitMQEventObserver observer = RabbitMQEventObserver.of(callerObj);
             observer.tagRuntimeCall(environment, observer.destinationOf(deliveryTag));
+            RabbitMQEventTransaction transaction = RabbitMQUtils.eventTransactionOf(callerObj);
             try {
                 channel.basicNack(deliveryTag, multiple, requeue);
                 callerObj.addNativeData(RabbitMQConstants.ACK_STATUS, true);
@@ -101,7 +105,7 @@ public class MessageUtils {
                         RabbitMQObservabilityConstants.TYPE_LISTENER, RabbitMQTracingUtil.nackOutcome(requeue),
                         deliveryTag, multiple, environment);
                 RabbitMQUtils.handleTransaction(callerObj, environment, () -> settled);
-                ChannelUtils.recordSettlement(callerObj, observer, deliveryTag, multiple,
+                ChannelUtils.recordSettlement(transaction, observer, deliveryTag, multiple,
                         ChannelUtils.nackOutcome(requeue));
             } catch (IOException | AlreadyClosedException exception) {
                 RabbitMQMetricsUtil.reportError(channel, RabbitMQObservabilityConstants.ERROR_TYPE_NACK);

@@ -89,6 +89,16 @@ public class RabbitMQTransactionContext implements BallerinaTransactionContext {
         return events;
     }
 
+    /**
+     * Whether this channel takes part in the current Ballerina transaction: an operation selected the channel's
+     * transaction, so the commit or rollback ends what the broker holds for it.
+     */
+    boolean isEnrolled() {
+        TransactionLocalContext transactionLocalContext =
+                TransactionResourceManager.getInstance().getCurrentTransactionContext();
+        return transactionLocalContext != null && transactionLocalContext.getTransactionContext(connectorId) == this;
+    }
+
     @Override
     public void close() {
         // Do nothing

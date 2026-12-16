@@ -277,6 +277,47 @@ public class RabbitMQEventObserverTest {
     }
 
     @Test
+    public void testDeliveryHandledAfterChannelLossIsNotTracked() {
+        FakeChannel channel = new FakeChannel();
+        RabbitMQEventObserver observer = observer();
+        observer.listen(null, channel.proxy());
+        channel.shutdown(false);
+
+        // Already queued in the client when the channel went down; the broker has requeued it
+        observer.received("orders", 10, 5, false, "onMessage");
+        Assert.assertEquals(observer.inflight(), 0);
+
+        // A recovered channel restarts its delivery tags and is tracked again
+        channel.recover();
+        observer.received("orders", 10, 1, false, "onMessage");
+        Assert.assertEquals(observer.inflight(), 1);
+    }
+
+    @Test
+    public void testTransactionalAckAllCoversOnlyEarlierDeliveries() {
+        RabbitMQEventObserver observer = observer();
+        observer.received("orders", 10, 1, false, null);
+        observer.received("orders", 10, 2, false, null);
+        RabbitMQEventTransaction transaction = new RabbitMQEventTransaction();
+        transaction.settled(observer, 0, true, RabbitMQEventConstants.OUTCOME_ACCEPTED);
+        // Arrives after the ack was sent, so the broker does not settle it with the commit
+        observer.received("orders", 10, 3, false, null);
+
+        transaction.end(true, false);
+        Assert.assertEquals(observer.inflight(), 1);
+        Assert.assertEquals(observer.destinationOf(3), "orders");
+    }
+
+    @Test
+    public void testTransactionalAckAllWithNothingOutstandingRecordsNothing() {
+        RabbitMQEventObserver observer = observer();
+        RabbitMQEventTransaction transaction = new RabbitMQEventTransaction();
+        transaction.settled(observer, 0, true, RabbitMQEventConstants.OUTCOME_ACCEPTED);
+        Assert.assertEquals(transaction.pending(), 0);
+        Assert.assertEquals(observer.highestDeliveryTag(), -1);
+    }
+
+    @Test
     public void testDisabledObserverIgnoresEveryEvent() {
         RabbitMQEventObserver observer = new RabbitMQEventObserver(false, RabbitMQEventConstants.TYPE_CLIENT,
                 "localhost", 5672);
@@ -403,9 +444,11 @@ public class RabbitMQEventObserverTest {
      */
     private static final class FakeChannel {
         private final List<ShutdownListener> shutdownListeners = new ArrayList<>();
+        private boolean open = true;
         private final Channel proxy = (Channel) Proxy.newProxyInstance(Channel.class.getClassLoader(),
                 new Class<?>[]{Channel.class}, (self, method, args) -> switch (method.getName()) {
                     case "addShutdownListener" -> shutdownListeners.add((ShutdownListener) args[0]);
+                    case "isOpen" -> open;
                     case "hashCode" -> System.identityHashCode(self);
                     case "equals" -> self == args[0];
                     case "toString" -> "test channel";
@@ -417,8 +460,13 @@ public class RabbitMQEventObserverTest {
         }
 
         void shutdown(boolean byApplication) {
+            open = false;
             ShutdownSignalException cause = new ShutdownSignalException(false, byApplication, null, null);
             shutdownListeners.forEach(listener -> listener.shutdownCompleted(cause));
+        }
+
+        void recover() {
+            open = true;
         }
     }
 

@@ -244,12 +244,13 @@ public class ChannelUtils {
         Channel channel = (Channel) clientObj.getNativeData(RabbitMQConstants.CHANNEL_NATIVE_OBJECT);
         RabbitMQEventObserver observer = RabbitMQEventObserver.of(clientObj);
         observer.tagRuntimeCall(environment, observer.destinationOf(deliveryTag));
+        RabbitMQEventTransaction transaction = RabbitMQUtils.eventTransactionOf(clientObj);
         try {
             channel.basicAck(deliveryTag, multiple);
             RabbitMQMetricsUtil.reportAcknowledgement(channel, RabbitMQObservabilityConstants.ACK);
             RabbitMQTracingUtil.traceSettlement(channel, RabbitMQObservabilityConstants.TYPE_CLIENT,
                     RabbitMQObservabilityConstants.OUTCOME_ACCEPTED, deliveryTag, multiple, environment);
-            recordSettlement(clientObj, observer, deliveryTag, multiple, RabbitMQEventConstants.OUTCOME_ACCEPTED);
+            recordSettlement(transaction, observer, deliveryTag, multiple, RabbitMQEventConstants.OUTCOME_ACCEPTED);
         } catch (IOException | ShutdownSignalException exception) {
             RabbitMQMetricsUtil.reportError(channel, RabbitMQObservabilityConstants.ERROR_TYPE_ACK);
             observer.ackFailed(deliveryTag, multiple);
@@ -260,11 +261,14 @@ public class ChannelUtils {
 
     /**
      * Records a successful basicAck or basicNack: at once, or when its transaction commits.
+     *
+     * @param transaction the broker transaction the channel was in when the operation was sent, from
+     *                    {@link RabbitMQUtils#eventTransactionOf} called before it; {@code null} when it took effect
+     *                    at once
      */
-    public static void recordSettlement(BObject owner, RabbitMQEventObserver observer, long deliveryTag,
-                                        boolean multiple, String outcome) {
+    public static void recordSettlement(RabbitMQEventTransaction transaction, RabbitMQEventObserver observer,
+                                        long deliveryTag, boolean multiple, String outcome) {
         try {
-            RabbitMQEventTransaction transaction = RabbitMQUtils.eventTransactionOf(owner);
             if (transaction != null) {
                 transaction.settled(observer, deliveryTag, multiple, outcome);
             } else {
@@ -276,7 +280,8 @@ public class ChannelUtils {
     }
 
     /**
-     * Records a successful publish: at once, or when its transaction commits.
+     * Records a successful publish: at once, or when its transaction commits. A publish enrolls the channel before
+     * it is sent, so the transaction is read after the publish.
      */
     private static void recordPublish(BObject owner, RabbitMQEventObserver observer, String exchange, long bytes) {
         try {
@@ -306,12 +311,13 @@ public class ChannelUtils {
         Channel channel = (Channel) clientObj.getNativeData(RabbitMQConstants.CHANNEL_NATIVE_OBJECT);
         RabbitMQEventObserver observer = RabbitMQEventObserver.of(clientObj);
         observer.tagRuntimeCall(environment, observer.destinationOf(deliveryTag));
+        RabbitMQEventTransaction transaction = RabbitMQUtils.eventTransactionOf(clientObj);
         try {
             channel.basicNack(deliveryTag, multiple, requeue);
             RabbitMQMetricsUtil.reportAcknowledgement(channel, RabbitMQObservabilityConstants.NACK);
             RabbitMQTracingUtil.traceSettlement(channel, RabbitMQObservabilityConstants.TYPE_CLIENT,
                     RabbitMQTracingUtil.nackOutcome(requeue), deliveryTag, multiple, environment);
-            recordSettlement(clientObj, observer, deliveryTag, multiple, nackOutcome(requeue));
+            recordSettlement(transaction, observer, deliveryTag, multiple, nackOutcome(requeue));
         } catch (IOException | ShutdownSignalException exception) {
             RabbitMQMetricsUtil.reportError(channel, RabbitMQObservabilityConstants.ERROR_TYPE_NACK);
             observer.ackFailed(deliveryTag, multiple);
