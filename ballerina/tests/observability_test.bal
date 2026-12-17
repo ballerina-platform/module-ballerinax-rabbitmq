@@ -28,6 +28,13 @@ const OBS_QUEUE = "ObsTestQueue";
 const OBS_PULL_QUEUE = "ObsTestPullQueue";
 const OBS_BIND_QUEUE = "ObsTestBindQueue";
 const OBS_MESSAGES = 3;
+const OBS_TX_EXCHANGE = "ObsTestTxExchange";
+const OBS_TX_QUEUE = "ObsTestTxQueue";
+const OBS_TX_ACK_QUEUE = "ObsTestTxAckQueue";
+const OBS_REQUEST_QUEUE = "ObsTestRequestQueue";
+const OBS_REPLY_QUEUE = "ObsTestReplyQueue";
+// The default exchange, which an onRequest reply is published to when the request came through it
+const DEFAULT_EXCHANGE_TEMPLATE = "amq.default";
 // Metric filters of this test's own series. Constants, so a filter can be extended with a spread.
 const LISTENER_QUEUE = {"type": "listener", "destination.template": OBS_QUEUE};
 const PULL_QUEUE = {"type": "client", "destination.template": OBS_PULL_QUEUE};
@@ -38,6 +45,7 @@ const EVENT_BYTES = "event_bytes_transferred_total";
 const EVENT_DATABINDING = "event_databinding_duration_seconds";
 const EVENT_INPROGRESS = "event_inprogress";
 const EVENT_LINKS = "event_links_active";
+const EVENT_INTERNAL_OPERATION = "event_internal_operation_duration_seconds";
 
 final readonly & string[] IDENTITY_TAGS = ["module", "protocol", "type", "server.address", "server.port"];
 final readonly & string[] EVENT_TOTAL_TAGS = [...IDENTITY_TAGS, "destination.template", "destination.kind",
@@ -50,11 +58,17 @@ final readonly & string[] EVENT_DATABINDING_TAGS = [...IDENTITY_TAGS, "destinati
 final readonly & string[] EVENT_INPROGRESS_TAGS = [...IDENTITY_TAGS, "destination.template", "destination.kind",
     "consumer.group", "destination.partition", "inprogress.kind"];
 final readonly & string[] EVENT_LINKS_TAGS = [...IDENTITY_TAGS, "destination.template", "link.kind"];
+final readonly & string[] EVENT_INTERNAL_OPERATION_TAGS = [...IDENTITY_TAGS, "destination.template",
+    "destination.kind", "operation.type", "error.type"];
 // Values of one message, which belong on spans and never on a metric
 final readonly & string[] EVENT_SCOPED_TAGS = ["event.id", "event.position", "event.size", "event.created",
     "event.key", "event.correlation_id", "event.redelivery_count"];
 
 int obsHandled = 0;
+int obsTxAcks = 0;
+int obsRequests = 0;
+// Read by the rollback test, so the transaction block has an explicit commit path too
+boolean rollbackObsTransaction = true;
 int obsBindHandled = 0;
 int obsBindLastPayload = -1;
 int obsBindErrors = 0;
@@ -70,6 +84,34 @@ service object {
             obsHandled += 1;
         }
         check caller->basicAck();
+    }
+};
+
+Service obsTxAckService =
+@ServiceConfig {
+    queueName: OBS_TX_ACK_QUEUE,
+    autoAck: false
+}
+service object {
+    remote function onMessage(BytesMessage message, Caller caller) returns error? {
+        transaction {
+            check caller->basicAck();
+            check commit;
+        }
+        if message.content.length() > 0 {
+            obsTxAcks += 1;
+        }
+    }
+};
+
+Service obsRequestService =
+@ServiceConfig {
+    queueName: OBS_REQUEST_QUEUE
+}
+service object {
+    remote function onRequest(BytesMessage message) returns string|error {
+        obsRequests += 1;
+        return "reply-to-" + check 'string:fromBytes(message.content);
     }
 };
 
@@ -219,10 +261,123 @@ function testObservabilityBindingFailure() returns error? {
     check publisher->close();
 }
 
+// On a transacted channel the broker applies publishes and acknowledgements at the commit, so their metrics wait
+// for it, and a rollback counts nothing.
+@test:Config {
+    groups: ["observability"]
+}
+function testObservabilityTransactionMetrics() returns error? {
+    Client txClient = check new (DEFAULT_HOST, DEFAULT_PORT);
+    check txClient->exchangeDeclare(OBS_TX_EXCHANGE, DIRECT_EXCHANGE);
+    check txClient->queueDeclare(OBS_TX_QUEUE);
+    check txClient->queuePurge(OBS_TX_QUEUE);
+    check txClient->queueBind(OBS_TX_QUEUE, OBS_TX_EXCHANGE, OBS_TX_QUEUE);
+    map<string> published = {"type": "client", "destination.template": OBS_TX_EXCHANGE,
+        "event.stage": "published", "event.outcome": "success"};
+
+    float beforeCommit = sumOf(EVENT_TOTAL, published);
+    float duringTransaction = -1.0;
+    transaction {
+        foreach int i in 1 ... 2 {
+            check txClient->publishMessage({content: string `tx-${i}`.toBytes(), exchange: OBS_TX_EXCHANGE,
+                routingKey: OBS_TX_QUEUE});
+        }
+        duringTransaction = sumOf(EVENT_TOTAL, published);
+        check commit;
+    }
+    test:assertEquals(duringTransaction, beforeCommit, msg = "Publishes in a transaction must wait for the commit.");
+    test:assertEquals(sumOf(EVENT_TOTAL, published), beforeCommit + 2.0,
+            msg = "A commit must count each publish in it once.");
+
+    float beforeRollback = sumOf(EVENT_TOTAL, published);
+    transaction {
+        check txClient->publishMessage({content: "rolled-back".toBytes(), exchange: OBS_TX_EXCHANGE,
+            routingKey: OBS_TX_QUEUE});
+        if rollbackObsTransaction {
+            rollback;
+        } else {
+            check commit;
+        }
+    }
+    test:assertEquals(sumOf(EVENT_TOTAL, published), beforeRollback,
+            msg = "A rolled back publish must not be counted.");
+    check txClient->close();
+
+    // The broker agrees: the two committed messages arrived and the rolled back one did not
+    Client reader = check new (DEFAULT_HOST, DEFAULT_PORT);
+    int delivered = 0;
+    BytesMessage|Error next = reader->consumeMessage(OBS_TX_QUEUE);
+    while next is BytesMessage {
+        delivered += 1;
+        next = reader->consumeMessage(OBS_TX_QUEUE);
+    }
+    test:assertEquals(delivered, 2,
+            msg = "The broker must hold the two committed messages and not the rolled back one.");
+
+    // Acknowledgements inside a transaction: each counts as accepted once, at the latest when it commits
+    check reader->queueDeclare(OBS_TX_ACK_QUEUE);
+    check reader->queuePurge(OBS_TX_ACK_QUEUE);
+    map<string> accepted = {"type": "listener", "destination.template": OBS_TX_ACK_QUEUE, "event.stage": "settled",
+        "event.outcome": "accepted", "handler.name": "onMessage"};
+    float acceptedBefore = sumOf(EVENT_TOTAL, accepted);
+    Listener txListener = check new (DEFAULT_HOST, DEFAULT_PORT);
+    check txListener.attach(obsTxAckService);
+    check txListener.'start();
+    foreach int i in 1 ... 2 {
+        check reader->publishMessage({content: string `tx-ack-${i}`.toBytes(), routingKey: OBS_TX_ACK_QUEUE});
+    }
+    test:assertTrue(waitUntil(() => obsTxAcks >= 2), msg = "The listener did not get both messages.");
+    test:assertTrue(waitUntil(() => sumOf(EVENT_TOTAL, accepted) >= acceptedBefore + 2.0),
+            msg = "The committed acknowledgements were not counted.");
+    test:assertEquals(sumOf(EVENT_TOTAL, accepted), acceptedBefore + 2.0,
+            msg = "Each committed acknowledgement must count once.");
+    test:assertEquals(sumOf(EVENT_INPROGRESS, {"type": "listener", "destination.template": OBS_TX_ACK_QUEUE,
+        "inprogress.kind": "inflight"}), 0.0, msg = "Committed acknowledgements must leave the in-flight count.");
+    check txListener.gracefulStop();
+    check reader->close();
+}
+
+// The listener publishes the reply to an onRequest handler itself, so the reply is counted as the listener's
+// publish and timed as an internal operation.
+@test:Config {
+    groups: ["observability"]
+}
+function testObservabilityRequestReplyMetrics() returns error? {
+    Client requester = check new (DEFAULT_HOST, DEFAULT_PORT);
+    check requester->queueDeclare(OBS_REQUEST_QUEUE);
+    check requester->queuePurge(OBS_REQUEST_QUEUE);
+    check requester->queueDeclare(OBS_REPLY_QUEUE);
+    check requester->queuePurge(OBS_REPLY_QUEUE);
+    map<string> replies = {"type": "listener", "destination.template": DEFAULT_EXCHANGE_TEMPLATE,
+        "event.stage": "published", "event.outcome": "success"};
+    float repliesBefore = sumOf(EVENT_TOTAL, replies);
+
+    Listener requestListener = check new (DEFAULT_HOST, DEFAULT_PORT);
+    check requestListener.attach(obsRequestService);
+    check requestListener.'start();
+    check requester->publishMessage({content: "ping".toBytes(), routingKey: OBS_REQUEST_QUEUE,
+        properties: {replyTo: OBS_REPLY_QUEUE}});
+    test:assertTrue(waitUntil(() => obsRequests >= 1), msg = "onRequest did not get the request.");
+    test:assertTrue(waitUntil(() => sumOf(EVENT_TOTAL, replies) >= repliesBefore + 1.0),
+            msg = "The reply was not counted as published.");
+
+    BytesMessage reply = check requester->consumeMessage(OBS_REPLY_QUEUE);
+    test:assertEquals(check 'string:fromBytes(reply.content), "reply-to-ping");
+    test:assertEquals(sumOf(EVENT_TOTAL, replies) - repliesBefore, 1.0, msg = "The reply must count once.");
+    test:assertTrue(sumOf(EVENT_BYTES, {"type": "listener", "destination.template": DEFAULT_EXCHANGE_TEMPLATE,
+        "direction": "outbound"}) > 0.0, msg = "The reply's outbound bytes were not counted.");
+    test:assertTrue(findMetrics(EVENT_INTERNAL_OPERATION, {"type": "listener",
+        "destination.template": DEFAULT_EXCHANGE_TEMPLATE, "operation.type": "publish", "error.type": "none"})
+            .length() > 0, msg = "The reply was not timed as an internal operation.");
+
+    check requestListener.gracefulStop();
+    check requester->close();
+}
+
 @test:Config {
     groups: ["observability"],
     dependsOn: [testObservabilityListenerMetrics, testObservabilityClientPullMetrics,
-        testObservabilityBindingFailure]
+        testObservabilityBindingFailure, testObservabilityTransactionMetrics, testObservabilityRequestReplyMetrics]
 }
 function testObservabilityMetricTagSets() {
     map<readonly & string[]> tagSets = {
@@ -230,7 +385,8 @@ function testObservabilityMetricTagSets() {
         [EVENT_BYTES]: EVENT_BYTES_TAGS,
         [EVENT_DATABINDING]: EVENT_DATABINDING_TAGS,
         [EVENT_INPROGRESS]: EVENT_INPROGRESS_TAGS,
-        [EVENT_LINKS]: EVENT_LINKS_TAGS
+        [EVENT_LINKS]: EVENT_LINKS_TAGS,
+        [EVENT_INTERNAL_OPERATION]: EVENT_INTERNAL_OPERATION_TAGS
     };
     foreach [string, readonly & string[]] [name, expected] in tagSets.entries() {
         observe:Metric[] metrics = findMetrics(name, {"module": "rabbitmq"});
