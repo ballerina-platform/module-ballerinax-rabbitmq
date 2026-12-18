@@ -444,13 +444,14 @@ public class ChannelUtils {
             channel.basicPublish(defaultExchangeName, routingKey.getValue(), basicProps, messageContentBytes);
             RabbitMQMetricsUtil.reportPublish(channel, defaultExchangeName, routingKey.getValue(),
                                               messageContentBytes.length);
-            recordPublish(channelObj, observer, defaultExchangeName, messageContentBytes.length);
             RabbitMQTracingUtil.tracePublishResourceInvocation(channel, defaultExchangeName, routingKey.getValue(),
                                                                correlationId, messageContentBytes.length,
                                                                environment);
             String exchange = defaultExchangeName;
             RabbitMQUtils.linkToTransaction(channelObj, environment,
                     () -> RabbitMQTracingUtil.publishLinks(environment, exchange, routingKey.getValue()));
+            // Last in the try: an error before it is counted once, as the failure the caller gets
+            recordPublish(channelObj, observer, defaultExchangeName, messageContentBytes.length);
         } catch (IOException | BError | ShutdownSignalException exception) {
             RabbitMQMetricsUtil.reportError(channel, RabbitMQObservabilityConstants.ERROR_TYPE_PUBLISH);
             observer.published(defaultExchangeName, false, 0);

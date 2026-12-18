@@ -202,8 +202,9 @@ public class MessageDispatcher {
         Object[] arguments = new Object[parameters.length];
         int index = 0;
         // Only binding is timed, not the type checks around it. A payload that cannot be bound goes to onError and
-        // the connector does not settle it (unlike Solace, which rejects it), so it is not counted rejected: with
-        // manual acknowledgement it stays in flight, as the broker still holds it unacknowledged.
+        // is counted received skipped with validation_failed. The connector does not settle it (unlike Solace, which
+        // rejects it), so it is not counted rejected: with manual acknowledgement it stays in flight, as the broker
+        // still holds it unacknowledged.
         long bindingNanos = 0;
         boolean bound = false;
         for (Parameter parameter : parameters) {

@@ -439,6 +439,17 @@ public class RabbitMQEventObserverTest {
     }
 
     @Test
+    public void testDisabledObserverAddsNoRuntimeTags() {
+        // With metrics off and tracing on, the connector's spans must keep exactly the tags they had before
+        RabbitMQEventObserver observer = new RabbitMQEventObserver(false, RabbitMQEventConstants.TYPE_LISTENER,
+                "localhost", 5672);
+        ObserverContext context = new ObserverContext();
+        observer.tagRuntimeContext(context, "orders");
+        observer.tagHandlerContext(context, "orders", "onMessage");
+        Assert.assertTrue(tagsOf(context).isEmpty(), "A disabled observer must not tag the runtime's context.");
+    }
+
+    @Test
     public void testFailedReplyCountsAsFailedPublish() {
         RabbitMQEventObserver observer = observer();
         // Metrics are off in unit tests, so these only must not throw for either outcome

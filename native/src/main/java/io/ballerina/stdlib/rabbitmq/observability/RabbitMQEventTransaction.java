@@ -153,6 +153,9 @@ public final class RabbitMQEventTransaction {
             ending = false;
         }
         if (!committed) {
+            // AMQP txRollback discards the transaction's publishes and acknowledgements: the publishes were never
+            // delivered, and the acknowledged messages stay unacknowledged on the channel, so nothing is counted and
+            // those messages stay in flight until a later ack, nack, close or channel loss settles them.
             return;
         }
         try {

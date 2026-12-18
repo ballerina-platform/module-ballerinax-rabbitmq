@@ -128,7 +128,8 @@ public final class RabbitMQEventObserver {
      * Attaches this observer to another Ballerina object, such as the Caller of a listener handler.
      */
     public void shareWith(BObject object) {
-        if (enabled && object != null) {
+        // Also when disabled, so the Caller keeps the listener's identity instead of the shared client default
+        if (object != null) {
             object.addNativeData(NATIVE_DATA_KEY, this);
         }
     }
@@ -301,7 +302,10 @@ public final class RabbitMQEventObserver {
     }
 
     /**
-     * Records the time taken to bind a received payload to the type the application asked for.
+     * Records the time taken to bind a received payload to the type the application asked for. A payload that
+     * cannot be bound or fails its constraints never reaches the handler or the caller as a message, so it is also
+     * counted as a second received event, {@code skipped} with {@code validation_failed}. The connector does not
+     * settle it: with manual acknowledgement it stays in flight, as the broker still holds it unacknowledged.
      *
      * @param handler      the service method it is bound for, or {@code null} for a client receive
      * @param elapsedNanos the time binding took, in nanoseconds
@@ -311,9 +315,17 @@ public final class RabbitMQEventObserver {
             return;
         }
         try {
+            String destination = queueTemplate(queue);
+            String handlerName = handler == null ? NONE : handler;
             RabbitMQEventMetricsUtil.reportDatabindingDuration(
-                    destinationContext(queueTemplate(queue), RabbitMQEventConstants.DESTINATION_KIND_QUEUE),
-                    handler == null ? NONE : handler, errorType(error), elapsedNanos / 1_000_000_000.0);
+                    destinationContext(destination, RabbitMQEventConstants.DESTINATION_KIND_QUEUE),
+                    handlerName, errorType(error), elapsedNanos / 1_000_000_000.0);
+            if (error != null) {
+                RabbitMQEventMetricsUtil.reportEventStage(
+                        eventContext(destination, RabbitMQEventConstants.DESTINATION_KIND_QUEUE),
+                        RabbitMQEventConstants.STAGE_RECEIVED, RabbitMQEventConstants.OUTCOME_SKIPPED,
+                        RabbitMQEventConstants.REASON_VALIDATION_FAILED, handlerName, 1);
+            }
         } catch (Throwable t) {
             log.debug("Failed to record a RabbitMQ data binding", t);
         }
@@ -559,7 +571,9 @@ public final class RabbitMQEventObserver {
      * own metrics can be filtered like the {@code event_*} metrics.
      */
     public void tagRuntimeContext(ObserverContext context, String destination) {
-        if (context == null) {
+        // The tags let the runtime's metrics be filtered like event_*; with metrics off they would only add span
+        // tags the connector did not set before
+        if (!enabled || context == null) {
             return;
         }
         try {
@@ -581,7 +595,7 @@ public final class RabbitMQEventObserver {
      * Tags the observer context a listener hands to the runtime for one handler call.
      */
     public void tagHandlerContext(ObserverContext context, String destination, String handler) {
-        if (context == null) {
+        if (!enabled || context == null) {
             return;
         }
         tagRuntimeContext(context, destination);
@@ -599,7 +613,7 @@ public final class RabbitMQEventObserver {
      * @param destination the destination template of the call, or {@code null} when it has none
      */
     public void tagRuntimeCall(Environment env, String destination) {
-        if (!ObserveUtils.isObservabilityEnabled()) {
+        if (!enabled || !ObserveUtils.isObservabilityEnabled()) {
             return;
         }
         try {

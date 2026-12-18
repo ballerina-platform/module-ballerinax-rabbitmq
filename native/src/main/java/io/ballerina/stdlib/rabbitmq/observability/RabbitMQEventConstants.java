@@ -88,6 +88,8 @@ public final class RabbitMQEventConstants {
 
     static final String OUTCOME_SUCCESS = "success";
     static final String OUTCOME_FAILURE = "failure";
+    // A received event the connector did not hand to the application as a message
+    static final String OUTCOME_SKIPPED = "skipped";
     // AMQP 1.0 terminal outcomes: basicAck, basicNack with requeue and basicNack without requeue map to these
     public static final String OUTCOME_ACCEPTED = "accepted";
     public static final String OUTCOME_RELEASED = "released";
@@ -95,6 +97,7 @@ public final class RabbitMQEventConstants {
 
     static final String REASON_ACK_FAILED = "ack_failed";
     static final String REASON_COMMIT_FAILED = "commit_failed";
+    static final String REASON_VALIDATION_FAILED = "validation_failed";
 
     static final String INPROGRESS_INFLIGHT = "inflight";
     static final String LINK_CONNECTION = "connection";

@@ -33,12 +33,18 @@ const OBS_TX_QUEUE = "ObsTestTxQueue";
 const OBS_TX_ACK_QUEUE = "ObsTestTxAckQueue";
 const OBS_REQUEST_QUEUE = "ObsTestRequestQueue";
 const OBS_REPLY_QUEUE = "ObsTestReplyQueue";
+const OBS_REQUEUE_QUEUE = "ObsTestRequeueQueue";
+const OBS_AUTO_ACK_QUEUE = "ObsTestAutoAckQueue";
+// Never declared: the publish to it is made on a closed client, so it never reaches the broker
+const OBS_FAILED_EXCHANGE = "ObsTestFailedExchange";
 // The default exchange, which an onRequest reply is published to when the request came through it
 const DEFAULT_EXCHANGE_TEMPLATE = "amq.default";
 // Metric filters of this test's own series. Constants, so a filter can be extended with a spread.
 const LISTENER_QUEUE = {"type": "listener", "destination.template": OBS_QUEUE};
 const PULL_QUEUE = {"type": "client", "destination.template": OBS_PULL_QUEUE};
 const PULL_INFLIGHT = {...PULL_QUEUE, "inprogress.kind": "inflight"};
+const REQUEUE_QUEUE = {"type": "client", "destination.template": OBS_REQUEUE_QUEUE};
+const AUTO_ACK_QUEUE = {"type": "listener", "destination.template": OBS_AUTO_ACK_QUEUE};
 
 const EVENT_TOTAL = "event_total";
 const EVENT_BYTES = "event_bytes_transferred_total";
@@ -66,6 +72,7 @@ final readonly & string[] EVENT_SCOPED_TAGS = ["event.id", "event.position", "ev
 
 int obsHandled = 0;
 int obsTxAcks = 0;
+int obsAutoAcked = 0;
 int obsRequests = 0;
 // Read by the rollback test, so the transaction block has an explicit commit path too
 boolean rollbackObsTransaction = true;
@@ -100,6 +107,19 @@ service object {
         }
         if message.content.length() > 0 {
             obsTxAcks += 1;
+        }
+    }
+};
+
+// autoAck defaults to true: the broker settles each message when it delivers it
+Service obsAutoAckService =
+@ServiceConfig {
+    queueName: OBS_AUTO_ACK_QUEUE
+}
+service object {
+    remote function onMessage(BytesMessage message) {
+        if message.content.length() > 0 {
+            obsAutoAcked += 1;
         }
     }
 };
@@ -248,6 +268,9 @@ function testObservabilityBindingFailure() returns error? {
     Listener bindListener = check new (DEFAULT_HOST, DEFAULT_PORT);
     check bindListener.attach(obsBindService);
     check bindListener.'start();
+    map<string> skipped = {"type": "listener", "destination.template": OBS_BIND_QUEUE, "event.stage": "received",
+        "event.outcome": "skipped", "event.outcome_reason": "validation_failed", "handler.name": "onMessage"};
+    float skippedBefore = sumOf(EVENT_TOTAL, skipped);
 
     check publisher->publishMessage({content: "not-an-int".toBytes(), routingKey: OBS_BIND_QUEUE});
     test:assertTrue(waitUntil(() => obsBindErrors >= 1), msg = "onError did not get the binding failure.");
@@ -256,8 +279,67 @@ function testObservabilityBindingFailure() returns error? {
     test:assertTrue(findMetrics(EVENT_DATABINDING, {"type": "listener", "destination.template": OBS_BIND_QUEUE,
         "handler.name": "onMessage", "error.type": "PayloadBindingError"}).length() > 0,
             msg = "The binding failure's error type was not recorded.");
+    test:assertEquals(sumOf(EVENT_TOTAL, skipped) - skippedBefore, 1.0,
+            msg = "A payload that cannot be bound must count once as received skipped with validation_failed.");
 
     check bindListener.gracefulStop();
+    check publisher->close();
+}
+
+// The settlement and publish outcomes the other tests do not reach: a nack with requeue, a publish that fails, and
+// an auto-ack listener.
+@test:Config {
+    groups: ["observability"]
+}
+function testObservabilitySettlementOutcomes() returns error? {
+    Client puller = check new (DEFAULT_HOST, DEFAULT_PORT);
+    check puller->queueDeclare(OBS_REQUEUE_QUEUE);
+    check puller->queuePurge(OBS_REQUEUE_QUEUE);
+    map<string> released = {...REQUEUE_QUEUE, "event.stage": "settled", "event.outcome": "released"};
+    map<string> inflight = {...REQUEUE_QUEUE, "inprogress.kind": "inflight"};
+    float releasedBefore = sumOf(EVENT_TOTAL, released);
+    float inflightBefore = sumOf(EVENT_INPROGRESS, inflight);
+
+    check puller->publishMessage({content: "requeue-me".toBytes(), routingKey: OBS_REQUEUE_QUEUE});
+    BytesMessage message = check puller->consumeMessage(OBS_REQUEUE_QUEUE, false);
+    check puller->basicNack(message, requeue = true);
+    test:assertEquals(sumOf(EVENT_TOTAL, released) - releasedBefore, 1.0,
+            msg = "A nack with requeue must count as released.");
+    test:assertEquals(sumOf(EVENT_INPROGRESS, inflight), inflightBefore,
+            msg = "A requeued message must leave the in-flight count.");
+    check puller->queuePurge(OBS_REQUEUE_QUEUE);
+    check puller->close();
+
+    // A publish on a closed client fails before it reaches the broker
+    map<string> failed = {"type": "client", "destination.template": OBS_FAILED_EXCHANGE, "event.stage": "published",
+        "event.outcome": "failure"};
+    float failedBefore = sumOf(EVENT_TOTAL, failed);
+    Error? failedPublish = puller->publishMessage({content: "too-late".toBytes(), exchange: OBS_FAILED_EXCHANGE,
+        routingKey: "none"});
+    test:assertTrue(failedPublish is Error, msg = "A publish on a closed client must fail.");
+    test:assertEquals(sumOf(EVENT_TOTAL, failed) - failedBefore, 1.0, msg = "A failed publish must count as failure.");
+    test:assertEquals(sumOf(EVENT_TOTAL, {"type": "client", "destination.template": OBS_FAILED_EXCHANGE,
+        "event.stage": "published", "event.outcome": "success"}), 0.0, msg = "A failed publish is not a success.");
+
+    // An auto-ack listener: the broker settles each message on delivery, so it is accepted and never in flight
+    Client publisher = check new (DEFAULT_HOST, DEFAULT_PORT);
+    check publisher->queueDeclare(OBS_AUTO_ACK_QUEUE);
+    check publisher->queuePurge(OBS_AUTO_ACK_QUEUE);
+    map<string> accepted = {...AUTO_ACK_QUEUE, "event.stage": "settled", "event.outcome": "accepted",
+        "handler.name": "onMessage"};
+    float acceptedBefore = sumOf(EVENT_TOTAL, accepted);
+    Listener autoListener = check new (DEFAULT_HOST, DEFAULT_PORT);
+    check autoListener.attach(obsAutoAckService);
+    check autoListener.'start();
+    foreach int i in 1 ... 2 {
+        check publisher->publishMessage({content: string `auto-${i}`.toBytes(), routingKey: OBS_AUTO_ACK_QUEUE});
+    }
+    test:assertTrue(waitUntil(() => obsAutoAcked >= 2), msg = "The auto-ack listener did not get both messages.");
+    test:assertEquals(sumOf(EVENT_TOTAL, accepted) - acceptedBefore, 2.0,
+            msg = "Each auto-ack delivery must count as accepted once.");
+    test:assertEquals(sumOf(EVENT_INPROGRESS, {...AUTO_ACK_QUEUE, "inprogress.kind": "inflight"}), 0.0,
+            msg = "An auto-ack delivery is never in flight.");
+    check autoListener.gracefulStop();
     check publisher->close();
 }
 
