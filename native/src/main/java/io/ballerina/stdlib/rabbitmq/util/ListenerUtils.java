@@ -35,6 +35,8 @@ import io.ballerina.stdlib.rabbitmq.MessageDispatcher;
 import io.ballerina.stdlib.rabbitmq.RabbitMQConstants;
 import io.ballerina.stdlib.rabbitmq.RabbitMQTransactionContext;
 import io.ballerina.stdlib.rabbitmq.RabbitMQUtils;
+import io.ballerina.stdlib.rabbitmq.observability.RabbitMQEventConstants;
+import io.ballerina.stdlib.rabbitmq.observability.RabbitMQEventObserver;
 import io.ballerina.stdlib.rabbitmq.observability.RabbitMQMetricsUtil;
 import io.ballerina.stdlib.rabbitmq.observability.RabbitMQObservabilityConstants;
 import io.ballerina.stdlib.rabbitmq.observability.RabbitMQTracingUtil;
@@ -85,6 +87,8 @@ public class ListenerUtils {
             listenerBObject.addNativeData(CONSTRAINT_VALIDATION,
                     connectionConfig.getBooleanValue(StringUtils.fromString(CONSTRAINT_VALIDATION)));
             RabbitMQMetricsUtil.reportNewConsumer(channel);
+            RabbitMQEventObserver.attach(listenerBObject, RabbitMQEventConstants.TYPE_LISTENER, host.getValue(),
+                    port, connection, channel);
             return null;
         }
         return result;
@@ -268,7 +272,12 @@ public class ListenerUtils {
                 RabbitMQMetricsUtil.reportConnectionClose(connection);
                 channel.close();
                 connection.close();
+                RabbitMQEventObserver.of(listenerBObject).closed();
             } catch (IOException | TimeoutException | ShutdownSignalException exception) {
+                // A stop that failed before the channel closed leaves the listener's metrics as they were
+                if (!channel.isOpen()) {
+                    RabbitMQEventObserver.of(listenerBObject).closed();
+                }
                 return RabbitMQUtils.returnErrorValue(RabbitMQConstants.CLOSE_CHANNEL_ERROR
                         + exception.getMessage());
             }
@@ -288,6 +297,7 @@ public class ListenerUtils {
             RabbitMQMetricsUtil.reportChannelClose(channel);
             RabbitMQMetricsUtil.reportConnectionClose(connection);
             connection.abort();
+            RabbitMQEventObserver.of(listenerBObject).closed();
         }
         return null;
     }

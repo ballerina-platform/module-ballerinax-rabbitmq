@@ -20,9 +20,11 @@ package io.ballerina.stdlib.rabbitmq;
 
 import com.rabbitmq.client.Channel;
 import io.ballerina.runtime.api.Environment;
+import io.ballerina.runtime.observability.ObserveUtils;
 import io.ballerina.runtime.transactions.BallerinaTransactionContext;
 import io.ballerina.runtime.transactions.TransactionLocalContext;
 import io.ballerina.runtime.transactions.TransactionResourceManager;
+import io.ballerina.stdlib.rabbitmq.observability.RabbitMQEventTransaction;
 import io.ballerina.stdlib.rabbitmq.observability.RabbitMQSpanLink;
 import io.ballerina.stdlib.rabbitmq.observability.RabbitMQTransactionTrace;
 
@@ -41,6 +43,10 @@ public class RabbitMQTransactionContext implements BallerinaTransactionContext {
     private final Channel channel;
     private final String connectorId;
     private final RabbitMQTransactionTrace trace;
+    private final RabbitMQEventTransaction events = new RabbitMQEventTransaction();
+    // Set once txSelect succeeded. AMQP 0-9-1 cannot take a channel out of transaction mode: after a commit or
+    // rollback the next transaction starts at once, so every later publish and ack waits for a commit.
+    private volatile boolean transactional = false;
 
     /**
      * Initializes the rabbitmq transaction context.
@@ -53,6 +59,9 @@ public class RabbitMQTransactionContext implements BallerinaTransactionContext {
         this.channel = channel;
         this.connectorId = connectorId;
         this.trace = new RabbitMQTransactionTrace(type);
+        if (ObserveUtils.isMetricsEnabled()) {
+            events.discardOnShutdown(channel);
+        }
     }
 
     @Override
@@ -67,6 +76,7 @@ public class RabbitMQTransactionContext implements BallerinaTransactionContext {
 
     private void end(boolean commit) {
         boolean failed = true;
+        events.ending();
         try {
             if (commit) {
                 channel.txCommit();
@@ -79,7 +89,20 @@ public class RabbitMQTransactionContext implements BallerinaTransactionContext {
             throw RabbitMQUtils.returnErrorValue(message + exception.getMessage());
         } finally {
             trace.finish(channel, commit, failed);
+            events.end(commit, failed);
         }
+    }
+
+    RabbitMQEventTransaction events() {
+        return events;
+    }
+
+    /**
+     * Whether the channel is in the broker's transaction mode, so a publish or ack sent now takes effect only at the
+     * next commit, in this Ballerina transaction or a later one.
+     */
+    boolean isTransactional() {
+        return transactional;
     }
 
     @Override
@@ -107,6 +130,7 @@ public class RabbitMQTransactionContext implements BallerinaTransactionContext {
         if (Objects.isNull(txContext)) {
             try {
                 channel.txSelect();
+                transactional = true;
             } catch (IOException exception) {
                 throw RabbitMQUtils.returnErrorValue("I/O Error occurred while initiating the transaction."
                         + exception.getMessage());

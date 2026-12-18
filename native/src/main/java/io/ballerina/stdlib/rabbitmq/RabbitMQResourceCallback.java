@@ -21,8 +21,11 @@ package io.ballerina.stdlib.rabbitmq;
 import com.rabbitmq.client.AMQP;
 import com.rabbitmq.client.Channel;
 import io.ballerina.runtime.api.values.BError;
+import io.ballerina.runtime.api.values.BObject;
 import io.ballerina.runtime.observability.ObserverContext;
 import io.ballerina.runtime.observability.tracer.BSpan;
+import io.ballerina.stdlib.rabbitmq.observability.RabbitMQEventObserver;
+import io.ballerina.stdlib.rabbitmq.observability.RabbitMQEventTransaction;
 import io.ballerina.stdlib.rabbitmq.observability.RabbitMQMetricsUtil;
 import io.ballerina.stdlib.rabbitmq.observability.RabbitMQObservabilityConstants;
 import io.ballerina.stdlib.rabbitmq.observability.RabbitMQTracingUtil;
@@ -46,6 +49,9 @@ public class RabbitMQResourceCallback {
     private String exchange = null;
     private String correlationId = null;
     private ObserverContext observerContext = null;
+    private RabbitMQEventObserver observer = null;
+    // The listener whose channel sends the reply, for the channel's transaction mode
+    private BObject listener = null;
 
     RabbitMQResourceCallback(CountDownLatch countDownLatch, Channel channel, String queueName, int size) {
         this.countDownLatch = countDownLatch;
@@ -71,22 +77,41 @@ public class RabbitMQResourceCallback {
         this.observerContext = observerContext;
     }
 
+    RabbitMQResourceCallback(CountDownLatch countDownLatch, Channel channel, String queueName, int size,
+                             String replyTo, String exchange, String correlationId, ObserverContext observerContext,
+                             RabbitMQEventObserver observer, BObject listener) {
+        this(countDownLatch, channel, queueName, size, replyTo, exchange, correlationId, observerContext);
+        this.observer = observer;
+        this.listener = listener;
+    }
+
     public void notifySuccess(Object obj) {
         if (obj instanceof BError) {
             ((BError) obj).printStackTrace();
         } else if (replyTo != null) {
             BSpan replySpan = null;
             boolean failed = true;
+            long replyStart = System.nanoTime();
+            int replySize = 0;
+            Throwable replyError = null;
+            // On a channel in transaction mode the broker holds the reply until the next commit
+            RabbitMQEventTransaction transaction = listener == null ? null
+                    : RabbitMQUtils.eventTransactionOf(listener);
             try {
                 byte[] reply = MessageUtils.convertDataIntoByteArray(obj);
+                replySize = reply.length;
                 replySpan = RabbitMQTracingUtil.startReplySpan(observerContext, channel, exchange, replyTo,
                         correlationId, reply.length);
                 channel.basicPublish(exchange, replyTo, replyProperties(replySpan), reply);
                 failed = false;
             } catch (IOException e) {
+                replyError = e;
                 throw RabbitMQUtils.returnErrorValue("error occurred while replying to the message");
             } finally {
                 RabbitMQTracingUtil.finishSpan(replySpan, failed);
+                if (observer != null) {
+                    observer.internallyPublished(exchange, replySize, replyStart, !failed, replyError, transaction);
+                }
             }
         }
         RabbitMQMetricsUtil.reportConsume(channel, queueName, size,

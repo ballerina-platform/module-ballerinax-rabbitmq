@@ -28,6 +28,9 @@ import io.ballerina.runtime.api.values.BObject;
 import io.ballerina.runtime.api.values.BString;
 import io.ballerina.stdlib.rabbitmq.RabbitMQConstants;
 import io.ballerina.stdlib.rabbitmq.RabbitMQUtils;
+import io.ballerina.stdlib.rabbitmq.observability.RabbitMQEventConstants;
+import io.ballerina.stdlib.rabbitmq.observability.RabbitMQEventObserver;
+import io.ballerina.stdlib.rabbitmq.observability.RabbitMQEventTransaction;
 import io.ballerina.stdlib.rabbitmq.observability.RabbitMQMetricsUtil;
 import io.ballerina.stdlib.rabbitmq.observability.RabbitMQObservabilityConstants;
 import io.ballerina.stdlib.rabbitmq.observability.RabbitMQSpanLink;
@@ -55,6 +58,10 @@ public class MessageUtils {
         } else if (ackMode) {
             return RabbitMQUtils.returnErrorValue(RabbitMQConstants.ACK_MODE_ERROR);
         } else {
+            RabbitMQEventObserver observer = RabbitMQEventObserver.of(callerObj);
+            observer.tagRuntimeCall(environment, observer.destinationOf(deliveryTag));
+            // Read before the ack: the first operation of a transaction enrolls the channel only after it is sent
+            RabbitMQEventTransaction transaction = RabbitMQUtils.eventTransactionOf(callerObj);
             try {
                 channel.basicAck(deliveryTag, multiple);
                 callerObj.addNativeData(RabbitMQConstants.ACK_STATUS, true);
@@ -62,9 +69,13 @@ public class MessageUtils {
                 List<RabbitMQSpanLink> settled = RabbitMQTracingUtil.traceSettlement(channel,
                         RabbitMQObservabilityConstants.TYPE_LISTENER, RabbitMQObservabilityConstants.OUTCOME_ACCEPTED,
                         deliveryTag, multiple, environment);
+                // Recorded before enrolling the channel, which can fail after the broker already took the ack
+                ChannelUtils.recordSettlement(transaction, observer, deliveryTag, multiple,
+                        RabbitMQEventConstants.OUTCOME_ACCEPTED);
                 RabbitMQUtils.handleTransaction(callerObj, environment, () -> settled);
             } catch (IOException | AlreadyClosedException exception) {
                 RabbitMQMetricsUtil.reportError(channel, RabbitMQObservabilityConstants.ERROR_TYPE_ACK);
+                observer.ackFailed(deliveryTag, multiple);
                 return RabbitMQUtils.returnErrorValue(RabbitMQConstants.ACK_ERROR + exception.getMessage());
             }
         }
@@ -84,6 +95,9 @@ public class MessageUtils {
             RabbitMQMetricsUtil.reportError(channel, RabbitMQObservabilityConstants.ERROR_TYPE_NACK);
             return RabbitMQUtils.returnErrorValue(RabbitMQConstants.ACK_MODE_ERROR);
         } else {
+            RabbitMQEventObserver observer = RabbitMQEventObserver.of(callerObj);
+            observer.tagRuntimeCall(environment, observer.destinationOf(deliveryTag));
+            RabbitMQEventTransaction transaction = RabbitMQUtils.eventTransactionOf(callerObj);
             try {
                 channel.basicNack(deliveryTag, multiple, requeue);
                 callerObj.addNativeData(RabbitMQConstants.ACK_STATUS, true);
@@ -91,9 +105,12 @@ public class MessageUtils {
                 List<RabbitMQSpanLink> settled = RabbitMQTracingUtil.traceSettlement(channel,
                         RabbitMQObservabilityConstants.TYPE_LISTENER, RabbitMQTracingUtil.nackOutcome(requeue),
                         deliveryTag, multiple, environment);
+                ChannelUtils.recordSettlement(transaction, observer, deliveryTag, multiple,
+                        ChannelUtils.nackOutcome(requeue));
                 RabbitMQUtils.handleTransaction(callerObj, environment, () -> settled);
             } catch (IOException | AlreadyClosedException exception) {
                 RabbitMQMetricsUtil.reportError(channel, RabbitMQObservabilityConstants.ERROR_TYPE_NACK);
+                observer.ackFailed(deliveryTag, multiple);
                 return RabbitMQUtils.returnErrorValue(RabbitMQConstants.NACK_ERROR
                         + exception.getMessage());
             }

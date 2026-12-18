@@ -41,6 +41,16 @@ test {
     useTestNG()
 }
 
+// JaCoCo is applied to every project by the root build; the XML report lets codecov count the native unit tests
+jacocoTestReport {
+    dependsOn test
+    reports {
+        xml.required = true
+    }
+}
+
+test.finalizedBy jacocoTestReport
+
 checkstyle {
     toolVersion '7.8.2'
     configFile rootProject.file("build-config/checkstyle/build/checkstyle.xml")

@@ -19,6 +19,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - Add the standard event-integration tags to RabbitMQ spans
 - Trace `onRequest` replies and transaction commits and rollbacks
 - Link acknowledgements, commits and rollbacks to the messages they settle
+- Add the `event_*` metrics of the Observability Standard for Event Integrations (`event_total`, `event_bytes_transferred_total`, `event_databinding_duration_seconds`, `event_internal_operation_duration_seconds`, `event_inprogress` and `event_links_active`) alongside the existing `rabbitmq_*` metrics
+- Add the module, protocol, type, destination and host tags to the runtime's metrics of RabbitMQ client calls and handlers
 
 ### Fixed
 

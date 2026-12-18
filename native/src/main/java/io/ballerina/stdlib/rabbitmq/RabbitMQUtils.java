@@ -39,8 +39,10 @@ import io.ballerina.runtime.api.values.BMap;
 import io.ballerina.runtime.api.values.BObject;
 import io.ballerina.runtime.api.values.BString;
 import io.ballerina.runtime.api.values.BTypedesc;
+import io.ballerina.runtime.observability.ObserveUtils;
 import io.ballerina.runtime.transactions.TransactionResourceManager;
 import io.ballerina.stdlib.constraint.Constraints;
+import io.ballerina.stdlib.rabbitmq.observability.RabbitMQEventTransaction;
 import io.ballerina.stdlib.rabbitmq.observability.RabbitMQSpanLink;
 import org.ballerinalang.langlib.value.CloneReadOnly;
 
@@ -135,6 +137,26 @@ public class RabbitMQUtils {
             if (!operationLinks.isEmpty()) {
                 transactionContext.addSpanLinks(environment, operationLinks);
             }
+        }
+    }
+
+    /**
+     * Returns the metrics of the broker transaction an operation on this object belongs to, or {@code null} when
+     * the operation takes effect at once because the channel never entered transaction mode. A channel stays in
+     * transaction mode after its Ballerina transaction ends, so an operation outside a Ballerina transaction can
+     * still wait for the next commit. Call it before sending the operation, as the broker sees the channel's mode
+     * at that point.
+     */
+    public static RabbitMQEventTransaction eventTransactionOf(BObject objectValue) {
+        if (!ObserveUtils.isMetricsEnabled()) {
+            return null;
+        }
+        try {
+            Object transactionContext = objectValue.getNativeData(RabbitMQConstants.RABBITMQ_TRANSACTION_CONTEXT);
+            return transactionContext instanceof RabbitMQTransactionContext context && context.isTransactional()
+                    ? context.events() : null;
+        } catch (Throwable t) {
+            return null;
         }
     }
 
